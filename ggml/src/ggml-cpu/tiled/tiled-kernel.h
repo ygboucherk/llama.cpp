@@ -35,6 +35,9 @@ struct tiled_tile_src0 {
     float    dmin[TILED_TILE_ROWS]; // dmin from each input block (if applicable), widened to F32
     int32_t   scales[TILED_TILE_ROWS * NB_MAX];  // per-subblock scale, stored as int32_t
     int32_t   mins[TILED_TILE_ROWS * NB_MAX];    // per-subblock min, used when HAS_MIN
+    // per-subblock float scale (q2_0): the 64-wide block scales are fp16, they cannot live in
+    // the int32 scales array. Only read by the FPSCALE kernel instantiations; unused otherwise.
+    alignas(64) float fscales[TILED_TILE_ROWS * NB_MAX];
 };
 
 // src1 tile: built from q8_K (wdata)
@@ -45,6 +48,10 @@ struct tiled_tile_src1 {
     alignas(64) int32_t bsums[(TILED_TILE_K / 16) * TILED_TILE_ROWS];
     // f32 (not f16): q8_k stores fp16, the unpack converts once
     float       d[TILED_TILE_ROWS];
+    // per-32 code scale for q8_0 activations (one d per 32 elements). Only the FPSCALE
+    // (q2_0) kernels read it: they fold it into the weight subblock scale so the 256-slab
+    // accumulator stays valid. Sized for the widest case (8 groups x TILED_TILE_ROWS).
+    alignas(64) float d32[(TILED_TILE_K / 32) * TILED_TILE_ROWS];
 };
 
 // per-thread workspace: all tiled state lives here, allocated in wdata (one slot per thread)
@@ -164,7 +171,7 @@ inline void tiled_unpk_tern8(const uint8_t * src, int8_t delta, uint8_t * dst) {
 // ACTBIAS (AVX2 only): the activation is pre-biased +128 by tiled_repack_src1,
 // num_k = K-blocks per row: the tile holds num_k slabs at row stride num_k*256
 // (Default case is num_k=1, 256x256 tiles, we go to longer num_k to improve memory bandwidth when num_rows is small)
-template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
+template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS, bool FPSCALE = false>
 void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                          int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 

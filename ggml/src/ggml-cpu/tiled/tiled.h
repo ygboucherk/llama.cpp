@@ -10,6 +10,9 @@ extern "C" {
 // Amount of wdata to reserve for tiled workspaces
 size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst);
 
+// master switch (GGML_CPU_TILED_MM env), shared with the ggml-cpu plan
+bool ggml_tiled_matmul_enabled(void);
+
 // tiled K-quant matmul; returns true if the op was computed here,
 // false to fall through to the stock path
 bool ggml_compute_forward_mul_mat_tiled(const struct ggml_compute_params * params,
