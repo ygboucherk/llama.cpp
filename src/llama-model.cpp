@@ -1729,7 +1729,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
-    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
+    // a device without mmap support only matters when it holds tensors of its own
+    const bool has_offload = n_gpu_layers > 0 && !devices.empty();
+    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && has_offload) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
             ggml_backend_dev_get_props(dev.dev, &props);
@@ -2087,11 +2089,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        bool host_ptr_buffers = (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft;
+        if (host_ptr_buffers) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
-            for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
+            for (uint32_t idx = 0; idx < ml.files.size() && host_ptr_buffers; idx++) {
                 // map the mmap regions that contain the tensors of this context
                 // this is important for metal with apple silicon: a backend buffer pins everything it
                 //     wraps, so the regions owned by the other contexts (lazy tensors read on demand
@@ -2103,12 +2106,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 for (const auto & range : ml.get_mapping_ranges(idx, ctx)) {
                     ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(dev, (char *) addr + range.first, range.last - range.first, max_size);
                     if (buf == nullptr) {
-                        throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
+                        // the backend cannot import this mapping, use a real buffer and copy instead
+                        bufs.clear();
+                        host_ptr_buffers = false;
+                        break;
                     }
                     bufs.emplace_back(buf);
                 }
             }
-        } else {
+        }
+        if (!host_ptr_buffers) {
             ggml_backend_buffer_t buf;
             if (ml.no_alloc) {
                 buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer

@@ -81,6 +81,7 @@ struct common_cpu_params {
 
 int32_t common_cpu_get_num_physical_cores();
 int32_t common_cpu_get_num_math();
+int32_t common_cpu_get_num_math_batch();
 
 //
 // Common params

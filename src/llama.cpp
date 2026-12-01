@@ -285,6 +285,13 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
         }
     }
 
+    // no layer is offloaded: keep the GPUs out of the scheduler, so that they do not reserve compute buffers
+    // for a graph that runs entirely on the CPU. Tensor overrides may still place weights on a GPU.
+    const bool has_tensor_override = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern != nullptr;
+    if (params.n_gpu_layers == 0 && !has_tensor_override && params.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+        model->devices.clear();
+    }
+
     // if using single GPU mode, remove all except the main GPU
     if (params.split_mode == LLAMA_SPLIT_MODE_NONE && !model->devices.empty()) {
         if (params.main_gpu < 0) {

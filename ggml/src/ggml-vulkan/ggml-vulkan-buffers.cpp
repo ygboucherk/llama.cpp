@@ -1050,19 +1050,21 @@ vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t si
         return {};
     }
 
-    uintptr_t uptr = reinterpret_cast<uintptr_t>(ptr);
-    if (uptr & (device->min_imported_host_pointer_alignment - 1)) {
+    const uintptr_t align = device->min_imported_host_pointer_alignment;
+    if (align == 0) {
         return {};
     }
-    if (size & (device->min_imported_host_pointer_alignment - 1)) {
-        return {};
-    }
+
+    // the loader passes exact tensor byte ranges; round them to the import granularity
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr) & ~(align - 1);
+    const uintptr_t end  = (reinterpret_cast<uintptr_t>(ptr) + size + align - 1) & ~(align - 1);
+    const size_t    asize = end - addr;
 
     const vk::MemoryPropertyFlags property_flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached;
 
     vk_buffer buf {};
     try {
-        buf = ggml_vk_create_buffer(device, size, { property_flags }, ptr);
+        buf = ggml_vk_create_buffer(device, asize, { property_flags }, reinterpret_cast<void *>(addr));
     } catch (vk::SystemError& e) {
         GGML_LOG_WARN("ggml_vulkan: Failed ggml_vk_create_buffer (%s)\n", e.what());
     }

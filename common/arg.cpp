@@ -896,8 +896,16 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
+    const bool n_threads_set       = params.cpuparams.n_threads       >= 0;
+    const bool n_threads_batch_set = params.cpuparams_batch.n_threads >= 0;
+
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
+
+    // only when neither count was requested: keep an explicit -t for both phases
+    if (!n_threads_set && !n_threads_batch_set) {
+        params.cpuparams_batch.n_threads = common_cpu_get_num_math_batch();
+    }
 
     postprocess_cpu_params(params.speculative.draft.cpuparams,       &params.cpuparams);
     postprocess_cpu_params(params.speculative.draft.cpuparams_batch, &params.cpuparams_batch);

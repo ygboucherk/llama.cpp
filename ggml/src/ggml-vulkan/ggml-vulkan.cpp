@@ -14127,9 +14127,11 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
 }
 
 void * ggml_backend_vk_buffer_get_base(ggml_backend_buffer_t buffer) {
+    const auto * bufctx = (const ggml_backend_vk_buffer_context *) buffer->context;
+    if (bufctx && bufctx->host_import && bufctx->dev_buffer && bufctx->dev_buffer->ptr) {
+        return bufctx->dev_buffer->ptr;
+    }
     return vk_ptr_base;
-
-    UNUSED(buffer);
 }
 
 enum ggml_status ggml_backend_vk_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
@@ -16609,12 +16611,21 @@ static void ggml_backend_vk_device_get_props(ggml_backend_dev_t dev, struct ggml
     props->type        = ggml_backend_vk_device_get_type(dev);
     props->device_id   = ctx->pci_bus_id.empty() ? nullptr : ctx->pci_bus_id.c_str();
     ggml_backend_vk_device_get_memory(dev, &props->memory_free, &props->memory_total);
+    const auto device = ggml_vk_get_device(ctx->device);
+    // opt-in: host-visible import only pays off on UMA iGPUs with enough RAM; discrete GPUs keep copying to VRAM
+    static int host_import_env = -1;
+    if (host_import_env < 0) {
+        const char * env = getenv("GGML_VK_HOST_IMPORT");
+        host_import_env = env ? atoi(env) : 0;
+    }
+    const bool host_ptr = host_import_env && ctx->is_integrated_gpu && device->external_memory_host;
+
     props->caps = {
         /* .async                 = */ true,
         /* .host_buffer           = */ true,
-        /* .buffer_from_host_ptr  = */ false,
+        /* .buffer_from_host_ptr  = */ host_ptr,
         /* .events                = */ true,
-        /* .mmap_support          = */ !ctx->is_integrated_gpu,
+        /* .mmap_support          = */ host_ptr || !ctx->is_integrated_gpu,
     };
 }
 
@@ -17409,8 +17420,11 @@ ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_d
     }
 
     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(device, std::move(buf), device->name);
+    bufctx->host_import = true;
 
-    ggml_backend_buffer_t ret = ggml_backend_buffer_init(ggml_backend_vk_device_get_buffer_type(dev), ggml_backend_vk_buffer_interface, bufctx, size);
+    // the imported buffer is aligned up, register the aligned size so that tensor ranges fit
+    const size_t buf_size = bufctx->dev_buffer->size;
+    ggml_backend_buffer_t ret = ggml_backend_buffer_init(ggml_backend_vk_device_get_buffer_type(dev), ggml_backend_vk_buffer_interface, bufctx, buf_size);
 
     return ret;
 }

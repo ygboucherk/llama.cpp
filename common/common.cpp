@@ -248,6 +248,16 @@ int32_t common_cpu_get_num_math() {
     return common_cpu_get_num_physical_cores();
 }
 
+// Batch work has enough parallelism to profit from the efficiency cores that hurt decode.
+int32_t common_cpu_get_num_math_batch() {
+#if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
+    if (is_hybrid_cpu()) {
+        return (int32_t) sysconf(_SC_NPROCESSORS_ONLN);
+    }
+#endif
+    return common_cpu_get_num_math();
+}
+
 // Helper for setting process priority
 
 #if defined(_WIN32)

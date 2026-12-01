@@ -1518,6 +1518,24 @@ struct mmid_row_mapping {
     int32_t i2;
 };
 
+#if defined(__AVX2__)
+static void ggml_compute_forward_mul_mat_id_one_chunk_q2_0(
+    struct ggml_tensor * dst,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * ids,
+    const int64_t cur_a,
+    const int64_t ir0_start,
+    const int64_t ir0_end,
+    const int64_t ir1_start,
+    const int64_t ir1_end,
+    const char * src0_cur,
+    const struct mmid_row_mapping * matrix_rows,
+    const size_t row_size,
+    const bool src1_cont,
+    const void * wdata);
+#endif
+
 static void ggml_compute_forward_mul_mat_id_one_chunk(
     struct ggml_tensor * dst,
     const struct ggml_tensor * src0,
@@ -1537,6 +1555,15 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const enum ggml_type type = src0->type;
+
+#if defined(__AVX2__)
+    if (type == GGML_TYPE_Q2_0 && ne00 % QK2_0 == 0 && ne00 <= 4096) {
+        ggml_compute_forward_mul_mat_id_one_chunk_q2_0(
+            dst, src0, src1, ids, cur_a, ir0_start, ir0_end, ir1_start, ir1_end,
+            src0_cur, matrix_rows, row_size, src1_cont, wdata);
+        return;
+    }
+#endif
 
     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
@@ -1580,6 +1607,75 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
         }
     }
 }
+
+#if defined(__AVX2__)
+static void ggml_compute_forward_mul_mat_id_one_chunk_q2_0(
+    struct ggml_tensor * dst,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * ids,
+    const int64_t cur_a,
+    const int64_t ir0_start,
+    const int64_t ir0_end,
+    const int64_t ir1_start,
+    const int64_t ir1_end,
+    const char * src0_cur,
+    const struct mmid_row_mapping * matrix_rows,
+    const size_t row_size,
+    const bool src1_cont,
+    const void * wdata) {
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const ggml_vec_dot_t vec_dot = type_traits_cpu[GGML_TYPE_Q2_0].vec_dot;
+
+    const int64_t blck_0 = 16;
+    const int64_t blck_1 = 16;
+
+    const size_t row_size_q8 = ggml_row_size(GGML_TYPE_Q8_0, ne10);
+
+    for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+        for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += 2) {
+                const int64_t n1 = MIN(2, ir1_end - ir1);
+
+                const char * src1_col[2] = { NULL, NULL };
+                float      * dst_col [2] = { NULL, NULL };
+
+                for (int j = 0; j < n1; ++j) {
+                    const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + j);
+                    const int64_t i11 = row_mapping.i1 % ne11;
+                    const int64_t i12 = row_mapping.i2;
+                    const int64_t i1  = row_mapping.i1;
+                    const int64_t i2  = row_mapping.i2;
+
+                    src1_col[j] = (const char *) wdata +
+                        (src1_cont || src1->type != GGML_TYPE_Q8_0
+                        ? (i11 + i12*ne11)*row_size_q8
+                        : (i11*nb11 + i12*nb12));
+
+                    dst_col[j] = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
+                }
+
+                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += 4) {
+                    const int64_t n0 = MIN(4, ir0_end - ir0);
+                    if (n1 == 2 && n0 == 4) {
+                        float * d0[2] = { dst_col[0] + ir0, dst_col[1] + ir0 };
+                        ggml_gemm_q2_0_q8_0_4x2(ne00, src0_cur + ir0*nb01, nb01, src1_col, d0);
+                    } else {
+                        for (int j = 0; j < n1; ++j) {
+                            for (int64_t i = 0; i < n0; ++i) {
+                                vec_dot(ne00, &dst_col[j][ir0 + i], 0,
+                                        src0_cur + (ir0 + i)*nb01, 0, src1_col[j], 0, 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
 
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 
@@ -1722,7 +1818,7 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         // tiled takes over if profitable for this expert (see tiled.h)
-        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), (int *)(atomic_current_chunk + cur_a), tiled_scratch)) {
             continue;
         }
 

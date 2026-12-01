@@ -4,7 +4,9 @@
 
 #include "ggml.h"
 
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #if defined(__AVX512VNNI__) || defined(__AVX2__) || defined(__AVX__)
 #include <immintrin.h>
@@ -205,6 +207,123 @@ static void tiled_run_microtile_vnni(const tiled_tile_src0 & src0, const tiled_t
 }
 
 #endif // __AVX512VNNI__ && __AVX512VL__
+
+#if defined(__AVXVNNI__) && defined(__AVX2__) && !defined(__AVX512VNNI__)
+
+// 256-bit AVX-VNNI microkernel: 4 src0 rows x 8 src1 cols band pass.
+// Same math and src1 interleave as the AVX512 path, at half the vector width: the 16-column
+// groups hold columns 0..7 in the low 32 bytes and 8..15 in the high 32 bytes, so a 256-bit
+// load at coff = 0 or 32 picks the half. 4-row bands keep acc16 + s1_acc within 16 ymm.
+template <int SUBBLK, bool HAS_MIN, int BIAS, int NK>
+static void tiled_run_micro_vnni256_4x8(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+                                        int i0, int j0, int half, int num_k, int slab, float * buf, int buf_stride) {
+    constexpr int NB = TILED_TILE_K / SUBBLK;
+    constexpr int NS = SUBBLK / 16;
+    constexpr int NG = SUBBLK / 4;
+
+    constexpr int NUM_ROWS = 4;
+
+    const int nkr  = (NK > 0) ? NK : num_k;
+    const int seff = (NK > 0) ? 0 : slab;
+    const int qk_stride = nkr * TILED_TILE_K;
+    const int qk_off = seff * TILED_TILE_K;
+    const int nb_stride = NB * nkr;
+    const int nb_off = seff * NB;
+    const int bs_stride = (nkr == 1) ? TILED_TILE_ROWS : TILED_MICRO;
+    const int bs_off = seff * TILED_MICRO;
+
+    const int coff = half * 32;    // byte offset of the 8-column half in the 64-byte group
+    const int jc   = j0 + half * 8; // src1 row (column) base for this half
+
+    const __m256 d1_vec = _mm256_loadu_ps(&src1.d[seff * TILED_MICRO + jc]);
+
+    __m256i s1_acc[NUM_ROWS];
+    for (int t = 0; t < NUM_ROWS; t++) { s1_acc[t] = _mm256_setzero_si256(); }
+    __m256i s2_acc[NUM_ROWS];
+    if constexpr (HAS_MIN) {
+        for (int t = 0; t < NUM_ROWS; t++) { s2_acc[t] = _mm256_setzero_si256(); }
+    }
+
+    const int32_t * bsums = src1.bsums;
+    for (int s = 0; s < NB; s++) {
+        __m256i bsums32 = _mm256_loadu_si256((const __m256i *) &bsums[(bs_off + s * NS) * bs_stride + jc]);
+        for (int u = 1; u < NS; u++) {
+            bsums32 = _mm256_add_epi32(bsums32, _mm256_loadu_si256((const __m256i *) &bsums[(bs_off + s * NS + u) * bs_stride + jc]));
+        }
+
+        __m256i bias32 = _mm256_setzero_si256();
+        if constexpr (BIAS != 0) {
+            bias32 = _mm256_mullo_epi32(bsums32, _mm256_set1_epi32(BIAS));
+        }
+
+        __m256i acc16[NUM_ROWS];
+        for (int t = 0; t < NUM_ROWS; t++) { acc16[t] = _mm256_setzero_si256(); }
+
+#ifdef __GNUC__
+        #pragma GCC unroll 8
+#endif
+        for (int g = 0; g < NG; g++) {
+            const int kg = s * NG + g;
+            // same interleave as the AVX512 path: [kg%16 @ TILED_TILE_K][kg/16 @ 64][row @ 4]
+            const __m256i codes = _mm256_loadu_si256((const __m256i *) &src1.q[(j0 / TILED_MICRO) * (TILED_MICRO * qk_stride)
+                + qk_off + (kg % TILED_MICRO) * qk_stride + (kg / TILED_MICRO) * (TILED_MICRO * 4) + coff]);
+            for (int t = 0; t < NUM_ROWS; t++) {
+                const uint32_t u4 = *(const uint32_t *) &src0.q[(i0 + t) * qk_stride + qk_off + kg * 4];
+                const __m256i u4b = _mm256_set1_epi32((int) u4);
+                acc16[t] = _mm256_dpbusd_epi32(acc16[t], u4b, codes);
+            }
+        }
+
+        // int correction: s1_acc += scales*(raw - BIAS*bsums)
+        for (int t = 0; t < NUM_ROWS; t++) {
+            const int ar = i0 + t;
+            __m256i rawi = acc16[t];
+            if constexpr (BIAS != 0) {
+                rawi = _mm256_sub_epi32(rawi, bias32);
+            }
+            s1_acc[t] = _mm256_add_epi32(s1_acc[t],
+                _mm256_mullo_epi32(rawi, _mm256_set1_epi32(src0.scales[ar * nb_stride + nb_off + s])));
+        }
+    }
+
+    if constexpr (HAS_MIN) {
+        for (int s = 0; s < NB; s++) {
+            __m256i bsums32 = _mm256_loadu_si256((const __m256i *) &bsums[(bs_off + s * NS) * bs_stride + jc]);
+            for (int u = 1; u < NS; u++) {
+                bsums32 = _mm256_add_epi32(bsums32, _mm256_loadu_si256((const __m256i *) &bsums[(bs_off + s * NS + u) * bs_stride + jc]));
+            }
+            for (int t = 0; t < NUM_ROWS; t++) {
+                s2_acc[t] = _mm256_add_epi32(s2_acc[t],
+                    _mm256_mullo_epi32(bsums32, _mm256_set1_epi32(src0.mins[(i0 + t) * nb_stride + nb_off + s])));
+            }
+        }
+    }
+
+    for (int t = 0; t < NUM_ROWS; t++) {
+        const int ar = i0 + t;
+        const int d_off = seff * TILED_MICRO + ar;
+        __m256 f1 = _mm256_cvtepi32_ps(s1_acc[t]);
+        __m256 result = _mm256_mul_ps(f1, _mm256_set1_ps(src0.d[d_off]));
+        if constexpr (HAS_MIN) {
+            __m256 f2 = _mm256_cvtepi32_ps(s2_acc[t]);
+            result = _mm256_fnmadd_ps(_mm256_set1_ps(src0.dmin[d_off]), f2, result);
+        }
+        float * p = &buf[(i0 + t) * buf_stride + jc];
+        _mm256_storeu_ps(p, _mm256_add_ps(_mm256_loadu_ps(p), _mm256_mul_ps(result, d1_vec)));
+    }
+}
+
+// 16x16 microtile as 8 bands of 4x8 (4 row bands x 2 column halves)
+template <int SUBBLK, bool HAS_MIN, int BIAS, int NK>
+static void tiled_run_microtile_vnni256(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+                                        int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
+    for (int r = 0; r < TILED_MICRO; r += 4) {
+        tiled_run_micro_vnni256_4x8<SUBBLK, HAS_MIN, BIAS, NK>(src0, src1, i0 + r, j0, 0, num_k, slab, buf, buf_stride);
+        tiled_run_micro_vnni256_4x8<SUBBLK, HAS_MIN, BIAS, NK>(src0, src1, i0 + r, j0, 1, num_k, slab, buf, buf_stride);
+    }
+}
+
+#endif // __AVXVNNI__ && __AVX2__ && !__AVX512VNNI__
 
 #if defined(__AVX2__)
 
@@ -502,6 +621,19 @@ static void tiled_run_microtile_avx(const tiled_tile_src0 & src0, const tiled_ti
 // num_k==1 dispatches to the NK=1 instantiation, whose strides/offsets are compile-time
 // constants (shifts/scaled-leas). num_k>1 (the narrow path) uses the NK=0 runtime-strided
 // version; it is memory-bound, so one version serves all of it.
+#if defined(__AVXVNNI__) && defined(__AVX2__) && !defined(__AVX512VNNI__)
+// escape hatch for benchmarking: GGML_TILED_VNNI256=0 forces the AVX2 path
+static bool tiled_vnni256_enabled(void) {
+    static bool enabled = true;
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        const char * env = getenv("GGML_TILED_VNNI256");
+        enabled = env == NULL || atoi(env) != 0;
+    });
+    return enabled;
+}
+#endif
+
 template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
 void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                          int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
@@ -511,6 +643,20 @@ void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & s
         tiled_run_microtile_vnni<SUBBLK, HAS_MIN, BIAS, 1>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
     } else {
         tiled_run_microtile_vnni<SUBBLK, HAS_MIN, BIAS, 0>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+    }
+#elif defined(__AVXVNNI__) && defined(__AVX2__)
+    if (tiled_vnni256_enabled()) {
+        if (standard) {
+            tiled_run_microtile_vnni256<SUBBLK, HAS_MIN, BIAS, 1>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+        } else {
+            tiled_run_microtile_vnni256<SUBBLK, HAS_MIN, BIAS, 0>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+        }
+    } else {
+        if (standard) {
+            tiled_run_microtile_avx2<SUBBLK, HAS_MIN, BIAS, 1, ACTBIAS>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+        } else {
+            tiled_run_microtile_avx2<SUBBLK, HAS_MIN, BIAS, 0, ACTBIAS>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+        }
     }
 #elif defined(__AVX2__)
     if (standard) {
@@ -632,6 +778,30 @@ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
         static const int col_order[16] = {0, 8, 1, 9, 4, 12, 5, 13, 2, 10, 3, 11, 6, 14, 7, 15};
         for (int g = 0; g < 16; g++) {
             _mm512_store_si512((void *) (cbase + col_order[g] * row_stride), v[g]);
+        }
+    }
+}
+#elif defined(__AVXVNNI__) && defined(__AVX2__)
+// AVX-VNNI (256-bit): same [kg%16][kg/16][row][4] interleave as the AVX512 path, so the 256-bit
+// microkernel reads the low/high 32 bytes of each 64-byte group. Scalar transpose: it runs once
+// per 16-row band, a small part of the band cost.
+void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+    GGML_UNUSED(bias);
+    const int n_tiles = num_k * (TILED_TILE_K / (TILED_MICRO * 4));
+    const int row_stride = num_k * TILED_TILE_K;
+    uint8_t * base = (uint8_t *) src1->q + row0 * row_stride;
+    for (int t = 0; t < n_tiles; t++) {
+        uint8_t * cbase = base + t * (TILED_MICRO * 4);
+        uint32_t tmp[TILED_MICRO][TILED_MICRO];
+        for (int r = 0; r < TILED_MICRO; r++) {
+            memcpy(tmp[r], cbase + r * row_stride, TILED_MICRO * 4);
+        }
+        for (int kg = 0; kg < TILED_MICRO; kg++) {
+            uint32_t out[TILED_MICRO];
+            for (int c = 0; c < TILED_MICRO; c++) {
+                out[c] = tmp[c][kg];
+            }
+            memcpy(cbase + kg * row_stride, out, TILED_MICRO * 4);
         }
     }
 }

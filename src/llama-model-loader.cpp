@@ -1582,7 +1582,22 @@ static mapping_ranges sub_ranges(const mapping_ranges & a, const mapping_ranges 
     return res;
 }
 
-std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_ranges(uint32_t idx, ggml_context * ctx) const {
+// group whole tensor ranges into chunks no larger than max_size, so no tensor crosses a chunk boundary
+static mapping_ranges chunk_ranges(mapping_ranges ranges, size_t max_size) {
+    std::sort(ranges.begin(), ranges.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+
+    mapping_ranges res;
+    for (const auto & range : ranges) {
+        if (res.empty() || range.last - res.back().first > max_size) {
+            res.push_back(range);
+        } else {
+            res.back().last = std::max(res.back().last, range.last);
+        }
+    }
+    return res;
+}
+
+std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_ranges(uint32_t idx, ggml_context * ctx, size_t max_range_size) const {
     GGML_ASSERT(idx < mappings.size());
 
     // data of this context, and data of the other contexts that share the same file
@@ -1614,7 +1629,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
         }
     }
 
-    return sub_ranges(merge_ranges(std::move(own_ranges)), merge_ranges(std::move(other)));
+    return sub_ranges(chunk_ranges(std::move(own_ranges), max_range_size), merge_ranges(std::move(other)));
 }
 
 void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {

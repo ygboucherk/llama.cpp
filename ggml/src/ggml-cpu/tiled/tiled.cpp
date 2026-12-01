@@ -627,7 +627,7 @@ static bool ggml_tiled_supported(const struct ggml_tensor * src0,
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
-            return true;
+            break;
         default:
             return false;
     }
@@ -841,6 +841,7 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
         int64_t                            cur_a,
         int64_t                            cne1,
         const int32_t *                    expert_rows,
+        int *                              chunk_ctr,
         char *                             scratch) {
 
     const struct ggml_tensor * src0 = dst->src[0];
@@ -863,32 +864,38 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
 
     // groups of TILED_MMID_GROUP rows; rounded up, the window tail is clamped in the gemm
     const int64_t ngroups = (ne01 + TILED_MMID_GROUP - 1) / TILED_MMID_GROUP;
-
-    const int64_t g0 = (ngroups * ith) / nth;
-    const int64_t g1 = (ngroups * (ith + 1)) / nth;
-
-    // no rows for this thread; nothing to do
-    if (g0 >= g1) {
-        return;
-    }
+    const int64_t nkwin   = (cne1 + TILED_TILE_K - 1) / TILED_TILE_K;
+    const int64_t ntasks  = nkwin * ngroups;
 
     // MUL_MAT_ID scatters the src1 rows per routed row: point each k window's rows
-    // at the routed src1 rows, then sweep the row windows
-    for (int64_t k = 0; k < cne1; k += TILED_TILE_K) {
+    // at the routed src1 rows, then sweep the row windows. The row pointer list is
+    // rebuilt only when the k window changes.
+    const block_q8_K * rows[TILED_TILE_ROWS];
+    int64_t rows_kidx = -1;
+
+    // dynamic (k window, row group) queue: threads pull tasks from the per-expert counter,
+    // so uneven group counts and slower cores do not leave the fast ones idle
+    for (int64_t task = ith; task < ntasks; ) {
+        const int64_t kidx  = task / ngroups;
+        const int64_t g     = task % ngroups;
+        const int64_t k     = kidx * TILED_TILE_K;
         const int64_t nrows = MIN(TILED_TILE_K, cne1 - k);
 
-        const block_q8_K * rows[TILED_TILE_ROWS];
-        for (int64_t i = 0; i < nrows; i++) {
-            const int64_t i11 = expert_rows[2 * (k + i) + 0] % ne11;
-            const int64_t i12 = expert_rows[2 * (k + i) + 1];
-            rows[i] = (const block_q8_K *) ((const char *) wdata + (i11 + i12 * ne11) * nbw1);
+        if (kidx != rows_kidx) {
+            for (int64_t i = 0; i < nrows; i++) {
+                const int64_t i11 = expert_rows[2 * (k + i) + 0] % ne11;
+                const int64_t i12 = expert_rows[2 * (k + i) + 1];
+                rows[i] = (const block_q8_K *) ((const char *) wdata + (i11 + i12 * ne11) * nbw1);
+            }
+            rows_kidx = kidx;
         }
 
-        for (int64_t g = g0; g < g1; g++) {
-            const int64_t r = g * TILED_MMID_GROUP;
+        tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(dst, src0, src0_cur, g * TILED_MMID_GROUP, k, nrows, expert_rows, rows, ws);
 
-            tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(dst, src0, src0_cur, r, k, nrows, expert_rows, rows, ws);
+        if (ntasks <= nth) {
+            break;
         }
+        task = __atomic_fetch_add(chunk_ctr, 1, __ATOMIC_RELAXED);
     }
 }
 
@@ -969,8 +976,9 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
             int64_t iir0_end = MIN(iir0 + TILE, ir0_end);
             const int n_src0 = (int) (iir0_end - iir0);
 
-            // result buffer zeroed once per macrotile
-            memset(ws->acc, 0, (size_t)TILED_TILE_ROWS * TILED_TILE_ROWS * sizeof(float));
+            // result buffer zeroed once per macrotile, only the rows that can be written
+            const int n_acc = (n_src0 + TILED_MICRO - 1) & ~(TILED_MICRO - 1);
+            memset(ws->acc, 0, (size_t)n_acc * TILED_TILE_ROWS * sizeof(float));
 
             if (n_src1 <= TILED_MICRO) {
                 // narrow path: if we have few enough rows, we're memory bound
@@ -1151,11 +1159,12 @@ static bool tiled_matmul_dispatch(const struct ggml_compute_params * params,
                                   const int32_t * expert_rows,
                                   int64_t cur_a,
                                   int64_t cne1,
+                                  int * chunk_ctr,
                                   char * scratch) {
     if (expert_rows == NULL) {
         ggml_compute_forward_mul_mat_tiled_driver<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(params, dst);
     } else {
-        ggml_compute_forward_mul_mat_id_tiled_one_expert<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(params, dst, cur_a, cne1, expert_rows, scratch);
+        ggml_compute_forward_mul_mat_id_tiled_one_expert<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(params, dst, cur_a, cne1, expert_rows, chunk_ctr, scratch);
     }
     return true;
 }
@@ -1166,42 +1175,47 @@ static bool ggml_tiled_matmul_type_dispatch(const struct ggml_compute_params * p
                                             const int32_t * expert_rows = NULL,
                                             int64_t cur_a = 0,
                                             int64_t cne1 = 0,
+                                            int * chunk_ctr = NULL,
                                             char * scratch = NULL) {
     switch (dst->src[0]->type) {
         case GGML_TYPE_Q6_K:
-            return tiled_matmul_dispatch<block_q6_K, 16, false, 32, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_q6_K, 16, false, 32, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_Q5_K:
-            return tiled_matmul_dispatch<block_q5_K, 32, true,  0, false>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_q5_K, 32, true,  0, false>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_Q4_K:
-            return tiled_matmul_dispatch<block_q4_K, 32, true,  0, false>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_q4_K, 32, true,  0, false>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_Q3_K:
-            return tiled_matmul_dispatch<block_q3_K, 16, false,  4, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_q3_K, 16, false,  4, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_Q2_K:
-            return tiled_matmul_dispatch<block_q2_K, 16, true,  0, false>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_q2_K, 16, true,  0, false>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_IQ4_XS:
-            return tiled_matmul_dispatch<block_iq4_xs, 32, false, 128, false>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_iq4_xs, 32, false, 128, false>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_IQ2_XXS:
-            return tiled_matmul_dispatch<block_iq2_xxs, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_iq2_xxs, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_IQ2_XS:
-            return tiled_matmul_dispatch<block_iq2_xs, 16, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_iq2_xs, 16, false, 128, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_IQ2_S:
-            return tiled_matmul_dispatch<block_iq2_s, 16, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_iq2_s, 16, false, 128, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_IQ3_XXS:
-            return tiled_matmul_dispatch<block_iq3_xxs, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_iq3_xxs, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_IQ3_S:
-            return tiled_matmul_dispatch<block_iq3_s, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_iq3_s, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_IQ1_S:
-            return tiled_matmul_dispatch<block_iq1_s, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_iq1_s, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_IQ1_M:
-            return tiled_matmul_dispatch<block_iq1_m, 16, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return tiled_matmul_dispatch<block_iq1_m, 16, false, 128, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         default:
             return false;
     }
 }
 
 static bool ggml_tiled_min_batch(int64_t rows) {
-    //  Profitable at rows >= 8, take even when unprofitable if we're forced
-    return rows >= 8 || ggml_tiled_matmul_forced();
+    static int min_rows = -1;
+    if (min_rows < 0) {
+        const char * env = getenv("GGML_CPU_TILED_MIN_BATCH");
+        min_rows = env ? atoi(env) : 4;
+    }
+    return rows >= min_rows || ggml_tiled_matmul_forced();
 }
 
 // tiled K-quant matmul; returns true if the op was computed here,
@@ -1230,6 +1244,7 @@ bool ggml_compute_forward_mul_mat_id_tiled(
         int64_t                            cur_a,
         int64_t                            cne1,
         const int32_t *                    expert_rows,
+        int *                              chunk_ctr,
         char *                             scratch) {
     if (params->use_ref) {
         return false;
@@ -1241,5 +1256,5 @@ bool ggml_compute_forward_mul_mat_id_tiled(
     if (!ggml_tiled_min_batch(cne1)) {
         return false;
     }
-    return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, scratch);
+    return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
 }
