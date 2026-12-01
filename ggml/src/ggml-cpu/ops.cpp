@@ -43,6 +43,98 @@ static void ggml_compute_forward_dup_same_cont(
     }
 }
 
+#if defined(__AVX2__)
+// transpose a contiguous F32 destination from a source whose dim 1 is contiguous
+// and whose dim 0 is strided (the layout produced by a permuted view)
+static void ggml_compute_forward_dup_transpose_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        const ggml_tensor * src0) {
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(src0->nb[1] == sizeof(float));
+    GGML_ASSERT(src0->nb[0] != sizeof(float));
+
+    GGML_TENSOR_UNARY_OP_LOCALS
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t nr = ne01;
+    const int64_t dr = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t i03 = 0; i03 < ne03; i03++) {
+        for (int64_t i02 = 0; i02 < ne02; i02++) {
+            for (int64_t i01 = ir0; i01 < ir1; ) {
+                const int64_t n1 = MIN(8, ir1 - i01);
+                const char * src_row = (const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03;
+                char       * dst_row = (char *)        dst->data + i01*nb1  + i02*nb2  + i03*nb3;
+
+                int64_t i00 = 0;
+                for (; i00 + 7 < ne00; i00 += 8) {
+                    if (n1 == 8) {
+                        const __m256 r0 = _mm256_loadu_ps((const float *) (src_row + (i00 + 0)*nb00));
+                        const __m256 r1 = _mm256_loadu_ps((const float *) (src_row + (i00 + 1)*nb00));
+                        const __m256 r2 = _mm256_loadu_ps((const float *) (src_row + (i00 + 2)*nb00));
+                        const __m256 r3 = _mm256_loadu_ps((const float *) (src_row + (i00 + 3)*nb00));
+                        const __m256 r4 = _mm256_loadu_ps((const float *) (src_row + (i00 + 4)*nb00));
+                        const __m256 r5 = _mm256_loadu_ps((const float *) (src_row + (i00 + 5)*nb00));
+                        const __m256 r6 = _mm256_loadu_ps((const float *) (src_row + (i00 + 6)*nb00));
+                        const __m256 r7 = _mm256_loadu_ps((const float *) (src_row + (i00 + 7)*nb00));
+
+                        const __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+                        const __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+                        const __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+                        const __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+                        const __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+                        const __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+                        const __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+                        const __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+
+                        const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+                        const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+                        const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+                        const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+                        const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+                        const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+                        const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+                        const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+                        _mm256_storeu_ps((float *) (dst_row + 0*nb1), _mm256_permute2f128_ps(s0, s4, 0x20));
+                        _mm256_storeu_ps((float *) (dst_row + 1*nb1), _mm256_permute2f128_ps(s1, s5, 0x20));
+                        _mm256_storeu_ps((float *) (dst_row + 2*nb1), _mm256_permute2f128_ps(s2, s6, 0x20));
+                        _mm256_storeu_ps((float *) (dst_row + 3*nb1), _mm256_permute2f128_ps(s3, s7, 0x20));
+                        _mm256_storeu_ps((float *) (dst_row + 4*nb1), _mm256_permute2f128_ps(s0, s4, 0x31));
+                        _mm256_storeu_ps((float *) (dst_row + 5*nb1), _mm256_permute2f128_ps(s1, s5, 0x31));
+                        _mm256_storeu_ps((float *) (dst_row + 6*nb1), _mm256_permute2f128_ps(s2, s6, 0x31));
+                        _mm256_storeu_ps((float *) (dst_row + 7*nb1), _mm256_permute2f128_ps(s3, s7, 0x31));
+                    } else {
+                        for (int64_t j = 0; j < n1; ++j) {
+                            for (int64_t k = 0; k < 8; ++k) {
+                                *(float *) (dst_row + j*nb1 + (i00 + k)*sizeof(float)) =
+                                    *(const float *) (src_row + j*sizeof(float) + (i00 + k)*nb00);
+                            }
+                        }
+                    }
+                }
+
+                for (; i00 < ne00; ++i00) {
+                    for (int64_t j = 0; j < n1; ++j) {
+                        *(float *) (dst_row + j*nb1 + i00*sizeof(float)) =
+                            *(const float *) (src_row + j*sizeof(float) + i00*nb00);
+                    }
+                }
+
+                i01 += n1;
+            }
+        }
+    }
+}
+#endif
+
 template<typename src_t, typename dst_t>
 static void ggml_compute_forward_dup_flt(
         const ggml_compute_params * params,
@@ -126,6 +218,14 @@ static void ggml_compute_forward_dup_flt(
                 }
             }
         } else {
+#if defined(__AVX2__)
+            if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, float>) {
+                if (src0->nb[1] == sizeof(float) && src0->nb[0] != sizeof(float)) {
+                    ggml_compute_forward_dup_transpose_f32(params, dst, src0);
+                    return;
+                }
+            }
+#endif
             //printf("%s: this is not optimal - fix me\n", __func__);
 
             size_t id = 0;
@@ -1731,40 +1831,36 @@ static void ggml_compute_forward_repeat_f32(
 
     const ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     GGML_ASSERT(ggml_can_repeat(src0, dst));
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
     // guaranteed to be an integer due to the check in ggml_can_repeat
     const int nr0 = (int)(ne0/ne00);
-    const int nr1 = (int)(ne1/ne01);
-    const int nr2 = (int)(ne2/ne02);
-    const int nr3 = (int)(ne3/ne03);
 
     // TODO: support for transposed / permuted tensors
     GGML_ASSERT(nb0  == sizeof(float));
     GGML_ASSERT(nb00 == sizeof(float));
 
-    // TODO: maybe this is not optimal?
-    for                         (int i3 = 0; i3 < nr3;  i3++) {
-        for                     (int k3 = 0; k3 < ne03; k3++) {
-            for                 (int i2 = 0; i2 < nr2;  i2++) {
-                for             (int k2 = 0; k2 < ne02; k2++) {
-                    for         (int i1 = 0; i1 < nr1;  i1++) {
-                        for     (int k1 = 0; k1 < ne01; k1++) {
-                            for (int i0 = 0; i0 < nr0;  i0++) {
-                                ggml_vec_cpy_f32(ne00,
-                                        (float *) ((char *)  dst->data + (i3*ne03 + k3)*nb3  + (i2*ne02 + k2)*nb2  + (i1*ne01 + k1)*nb1  + (i0*ne00)*nb0),
-                                        (float *) ((char *) src0->data + (          k3)*nb03 + (          k2)*nb02 + (          k1)*nb01));
-                            }
-                        }
-                    }
-                }
-            }
+    const int64_t nr = ne1*ne2*ne3;
+    const int64_t dr = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i1 = ir % ne1;
+        const int64_t i2 = (ir / ne1) % ne2;
+        const int64_t i3 = ir / (ne1*ne2);
+
+        const int64_t k1 = i1 % ne01;
+        const int64_t k2 = i2 % ne02;
+        const int64_t k3 = i3 % ne03;
+
+        const float * x = (const float *) ((const char *) src0->data + k3*nb03 + k2*nb02 + k1*nb01);
+        float * y = (float *) ((char *) dst->data + i3*nb3 + i2*nb2 + i1*nb1);
+
+        for (int i0 = 0; i0 < nr0; ++i0) {
+            ggml_vec_cpy_f32(ne00, y + i0*ne00, x);
         }
     }
 }
@@ -4148,11 +4244,7 @@ static void ggml_compute_forward_rms_norm_f32(
             for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
-                ggml_float sum = 0.0;
-                // worth switching to explicit SIMD?
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    sum += (ggml_float)(x[i00] * x[i00]);
-                }
+                const ggml_float sum = ggml_vec_sum_sq_f32(ne00, x);
 
                 const float mean  = sum/ne00;
                 const float scale = 1.0f/sqrtf(mean + eps);
@@ -4172,8 +4264,7 @@ static void ggml_compute_forward_rms_norm_f32(
                         y[i00] = x[i00] * scale * w[i00];
                     }
                 } else {
-                    memcpy(y, x, ne00 * sizeof(float));
-                    ggml_vec_scale_f32(ne00, y, scale);
+                    ggml_vec_scale_f32_src(ne00, y, x, scale);
                 }
             }
         }
@@ -4570,16 +4661,19 @@ static void ggml_compute_forward_l2_clip_f32(
                 char * y = (char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3;
 
                 ggml_float sum = 0.0;
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    const float xi = *(const float *) (x + i00*nb00);
-                    sum += (ggml_float)(xi * xi);
+                if (nb00 == sizeof(float)) {
+                    sum = ggml_vec_sum_sq_f32(ne00, (const float *) x);
+                } else {
+                    for (int64_t i00 = 0; i00 < ne00; i00++) {
+                        const float xi = *(const float *) (x + i00*nb00);
+                        sum += (ggml_float)(xi * xi);
+                    }
                 }
 
                 const float factor = fminf(1.0f, tau/(sqrtf((float) sum) + eps));
 
                 if (nb00 == sizeof(float) && nb0 == sizeof(float)) {
-                    memcpy(y, x, ne00 * sizeof(float));
-                    ggml_vec_scale_f32(ne00, (float *) y, factor);
+                    ggml_vec_scale_f32_src(ne00, (float *) y, (const float *) x, factor);
                 } else {
                     for (int64_t i00 = 0; i00 < ne00; i00++) {
                         const float xi = *(const float *) (x + i00*nb00);
@@ -5896,9 +5990,10 @@ void ggml_compute_forward_diag(
 
 static void ggml_compute_forward_soft_max_f32(
         const ggml_compute_params * params,
-              ggml_tensor * dst) {
+              ggml_tensor * dst,
+        const ggml_tensor * src0,
+        const ggml_tensor * bias) {
 
-    const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * src2 = dst->src[2];
 
@@ -5935,8 +6030,9 @@ static void ggml_compute_forward_soft_max_f32(
 
     const bool use_f16 = (src1 && src1->type == GGML_TYPE_F16);
 
-    // sinks
-    const float * sk = src2 ? (float *)((char *) src2->data) : nullptr;
+    // sinks: [n_head] (per head), [n_head, n_tokens] (per head and token),
+    // or [1, n_head, n_tokens] (same, with a leading singleton)
+    const float * sk = src2 ? (const float *) src2->data : nullptr;
 
     for (int64_t i03 = 0; i03 < ne03; i03++) {
         for (int64_t i02 = 0; i02 < ne02; i02++) {
@@ -5949,23 +6045,56 @@ static void ggml_compute_forward_soft_max_f32(
                 const uint32_t h = i02; // head
                 const float slope = (max_bias > 0.0f) ? h < n_head_log2 ? powf(m0, h + 1) : powf(m1, 2*(h - n_head_log2) + 1) : 1.0f;
 
-                float * sp = (float *)((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
-                float * dp = (float *)((char *)  dst->data + i01*nb1  + i02*nb2  + i03*nb3);
+                float       * sp = (float *)((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+                const float * bp = bias ? (const float *)((const char *) bias->data + i01*bias->nb[1] + i02*bias->nb[2] + i03*bias->nb[3]) : nullptr;
+                float       * dp = (float *)((char *)  dst->data + i01*nb1  + i02*nb2  + i03*nb3);
 
                 // broadcast the mask across rows
                 ggml_fp16_t * mp_f16 = src1 ? (ggml_fp16_t *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
                 float       * mp_f32 = src1 ? (float       *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
 
-                ggml_vec_cpy_f32  (ne00, wp, sp);
-                ggml_vec_scale_f32(ne00, wp, scale);
-                if (mp_f32) {
-                    if (use_f16) {
+                float sk_val = 0.0f;
+                if (sk) {
+                    if (src2->ne[0] == 1) {
+                        // [1, n_head, n_tokens]
+                        sk_val = *(const float *)((const char *) src2->data + i02*src2->nb[1] + i01*src2->nb[2] + i03*src2->nb[3]);
+                    } else if (src2->ne[1] > 1) {
+                        // [n_head, n_tokens]
+                        sk_val = *(const float *)((const char *) src2->data + i02*src2->nb[0] + i01*src2->nb[1] + i03*src2->nb[2]);
+                    } else {
+                        // [n_head]
+                        sk_val = *(const float *)((const char *) src2->data + i02*src2->nb[0]);
+                    }
+                }
+
+                if (mp_f32 && !use_f16) {
+                    int i = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+                    const __m256 vs = _mm256_set1_ps(scale);
+                    const __m256 vg = _mm256_set1_ps(slope);
+                    for (; i + 7 < ne00; i += 8) {
+                        __m256 v = _mm256_mul_ps(_mm256_loadu_ps(sp + i), vs);
+                        if (bp) {
+                            v = _mm256_fmadd_ps(_mm256_loadu_ps(bp + i), vs, v);
+                        }
+                        v = _mm256_fmadd_ps(_mm256_loadu_ps(mp_f32 + i), vg, v);
+                        _mm256_storeu_ps(wp + i, v);
+                    }
+#endif
+                    for (; i < ne00; ++i) {
+                        wp[i] = sp[i]*scale + (bp ? bp[i]*scale : 0.0f) + slope*mp_f32[i];
+                    }
+                } else {
+                    if (bp) {
                         for (int i = 0; i < ne00; ++i) {
-                            wp[i] += slope*GGML_CPU_FP16_TO_FP32(mp_f16[i]);
+                            wp[i] = (sp[i] + bp[i])*scale;
                         }
                     } else {
+                        ggml_vec_scale_f32_src(ne00, wp, sp, scale);
+                    }
+                    if (mp_f32) {
                         for (int i = 0; i < ne00; ++i) {
-                            wp[i] += slope*mp_f32[i];
+                            wp[i] += slope*GGML_CPU_FP16_TO_FP32(mp_f16[i]);
                         }
                     }
                 }
@@ -5982,14 +6111,14 @@ static void ggml_compute_forward_soft_max_f32(
 
                 // if we have sinks, make a correction as if they were included in the softmax
                 if (sk) {
-                    max = MAX(max, sk[i02]);
+                    max = MAX(max, sk_val);
                 }
 
                 ggml_float sum = ggml_vec_soft_max_f32(ne00, dp, wp, max);
                 assert(sum > 0.0);
 
                 if (sk) {
-                    sum += (ggml_float) expf(sk[i02] - max);
+                    sum += (ggml_float) expf(sk_val - max);
                 }
 
                 sum = 1.0/sum;
@@ -6006,6 +6135,19 @@ static void ggml_compute_forward_soft_max_f32(
     }
 }
 
+// Fused ADD + SOFT_MAX: dst = softmax(scale*(a + b) + mask, ...)
+void ggml_compute_forward_soft_max_f32_fused(
+        const ggml_compute_params * params,
+              ggml_tensor * dst,
+        const ggml_tensor * add) {
+
+    GGML_ASSERT(dst->op == GGML_OP_SOFT_MAX);
+    GGML_ASSERT(add->op == GGML_OP_ADD);
+    GGML_ASSERT(dst->src[0] == add);
+
+    ggml_compute_forward_soft_max_f32(params, dst, add->src[0], add->src[1]);
+}
+
 void ggml_compute_forward_soft_max(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -6015,7 +6157,7 @@ void ggml_compute_forward_soft_max(
     switch (src0->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_soft_max_f32(params, dst);
+                ggml_compute_forward_soft_max_f32(params, dst, dst->src[0], nullptr);
             } break;
         default:
             {
@@ -10018,7 +10160,6 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int nth = params->nth;
 
     const int nc  = src1->ne[0]; // d_conv
-    const int ncs = src0->ne[0]; // d_conv - 1 + n_t
     const int nr  = src0->ne[1]; // d_inner
     const int n_t =  dst->ne[1]; // tokens per sequence
     const int n_s =  dst->ne[2]; // number of sequences in the batch
@@ -10037,25 +10178,33 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int ir  = ir1 - ir0;
 
     for (int i3 = 0; i3 < n_s; ++i3) {
-        for (int i2 = 0; i2 < n_t; ++i2) {
-            // {d_conv - 1 + n_t, d_inner, n_seqs}
-            // sliding window
-            const float * s = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
-            const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
-            float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
+        for (int i1 = 0; i1 < ir; ++i1) {
+            const int ic = ir0 + i1;
+            const float * s0 = (const float *) ((const char *) src0->data + ic*src0->nb[1] + i3*src0->nb[2]);
+            const float * c  = (const float *) ((const char *) src1->data + ic*src1->nb[1]);
+            float       * x0 = (float *) ((char *) dst->data + ic*dst->nb[0] + i3*dst->nb[2]);
 
-            // TODO: transpose the output for smaller strides for big batches?
-            // d_inner
-            for (int i1 = 0; i1 < ir; ++i1) {
-                // rowwise dot product
-                // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
-                float sumf = 0.0f;
-
-                // d_conv
+            int i2 = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+            for (; i2 + 7 < n_t; i2 += 8) {
+                __m256 acc = _mm256_setzero_ps();
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
+                    const __m256 sv = _mm256_loadu_ps(s0 + i2 + i0);
+                    acc = _mm256_fmadd_ps(sv, _mm256_set1_ps(c[i0]), acc);
                 }
-                x[i1] = sumf;
+                float tmp[8];
+                _mm256_storeu_ps(tmp, acc);
+                for (int j = 0; j < 8; ++j) {
+                    *(float *) ((char *) x0 + (i2 + j)*dst->nb[1]) = tmp[j];
+                }
+            }
+#endif
+            for (; i2 < n_t; ++i2) {
+                float sumf = 0.0f;
+                for (int i0 = 0; i0 < nc; ++i0) {
+                    sumf += s0[i2 + i0] * c[i0];
+                }
+                *(float *) ((char *) x0 + i2*dst->nb[1]) = sumf;
             }
         }
     }

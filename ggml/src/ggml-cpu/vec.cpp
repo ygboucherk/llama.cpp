@@ -713,6 +713,40 @@ ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const floa
     return sum/n;
 }
 
+ggml_float ggml_vec_sum_sq_f32(const int n, const float * x) {
+    int i = 0;
+    ggml_float sum = 0.0;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256d sum0 = _mm256_setzero_pd();
+    __m256d sum1 = _mm256_setzero_pd();
+    __m256d sum2 = _mm256_setzero_pd();
+    __m256d sum3 = _mm256_setzero_pd();
+    for (; i + 15 < n; i += 16) {
+        const __m256 v0 = _mm256_loadu_ps(x + i + 0);
+        const __m256 v1 = _mm256_loadu_ps(x + i + 8);
+        const __m256d d0 = _mm256_cvtps_pd(_mm256_castps256_ps128(v0));
+        const __m256d d1 = _mm256_cvtps_pd(_mm256_extractf128_ps(v0, 1));
+        const __m256d d2 = _mm256_cvtps_pd(_mm256_castps256_ps128(v1));
+        const __m256d d3 = _mm256_cvtps_pd(_mm256_extractf128_ps(v1, 1));
+        sum0 = _mm256_fmadd_pd(d0, d0, sum0);
+        sum1 = _mm256_fmadd_pd(d1, d1, sum1);
+        sum2 = _mm256_fmadd_pd(d2, d2, sum2);
+        sum3 = _mm256_fmadd_pd(d3, d3, sum3);
+    }
+    const __m256d s01 = _mm256_add_pd(sum0, sum1);
+    const __m256d s23 = _mm256_add_pd(sum2, sum3);
+    const __m256d s   = _mm256_add_pd(s01, s23);
+    const __m128d lo  = _mm256_castpd256_pd128(s);
+    const __m128d hi  = _mm256_extractf128_pd(s, 1);
+    const __m128d r   = _mm_add_pd(lo, hi);
+    sum = _mm_cvtsd_f64(r) + _mm_cvtsd_f64(_mm_unpackhi_pd(r, r));
+#endif
+    for (; i < n; ++i) {
+        sum += (ggml_float)(x[i] * x[i]);
+    }
+    return sum;
+}
+
 ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float max) {
     int i = 0;
     ggml_float sum = 0;

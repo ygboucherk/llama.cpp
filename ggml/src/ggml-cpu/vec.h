@@ -76,6 +76,7 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x);
 ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const float mean); //it will also center y ( y = y - mean )
 ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float max);
 ggml_float ggml_vec_log_soft_max_f32(const int n, float * y, const float * x, float max);
+ggml_float ggml_vec_sum_sq_f32(const int n, const float * x);
 
 inline static void ggml_vec_set_i8(const int n, int8_t * x, const int8_t v) { for (int i = 0; i < n; ++i) x[i] = v; }
 inline static void ggml_vec_set_i16(const int n, int16_t * x, const int16_t v) { for (int i = 0; i < n; ++i) x[i] = v; }
@@ -732,6 +733,19 @@ inline static void ggml_vec_mad1_f32(const int n, float * y, const float * x, co
         y[i] = x[i]*s + b;
     }
 #endif
+}
+
+inline static void ggml_vec_scale_f32_src(const int n, float * y, const float * x, const float v) {
+    int i = 0;
+#if defined(__AVX2__)
+    const __m256 vv = _mm256_set1_ps(v);
+    for (; i + 7 < n; i += 8) {
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), vv));
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = x[i]*v;
+    }
 }
 
 //inline static void ggml_vec_scale_f32(const int n, float * y, const float   v) { for (int i = 0; i < n; ++i) y[i] *= v;          }

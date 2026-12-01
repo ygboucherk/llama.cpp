@@ -1627,6 +1627,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk_q2_0(
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    GGML_UNUSED(row_size);
+
     const ggml_vec_dot_t vec_dot = type_traits_cpu[GGML_TYPE_Q2_0].vec_dot;
 
     const int64_t blck_0 = 16;
@@ -3231,6 +3233,27 @@ static int ggml_cpu_try_fuse_ops(
                 mul_w->nb[0]        == sizeof(float)) {
 
                 ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
+                return 1;
+            }
+        }
+    }
+
+    if (node->op == GGML_OP_ADD) {
+        // ADD + SOFT_MAX fusion, for the attention bias
+        const enum ggml_op fuse_ops[] = { GGML_OP_ADD, GGML_OP_SOFT_MAX };
+        if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
+            struct ggml_tensor * sm = cgraph->nodes[node_n + 1];
+            if (sm->src[0] == node &&
+                node->type         == GGML_TYPE_F32 &&
+                sm->type           == GGML_TYPE_F32 &&
+                node->src[0]->type == GGML_TYPE_F32 &&
+                node->src[1]->type == GGML_TYPE_F32 &&
+                node->src[0]->nb[0] == sizeof(float) &&
+                node->src[1]->nb[0] == sizeof(float) &&
+                ggml_are_same_shape(node->src[0], node) &&
+                ggml_are_same_shape(node->src[1], node)) {
+
+                ggml_compute_forward_soft_max_f32_fused(params, sm, node);
                 return 1;
             }
         }

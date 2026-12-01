@@ -267,8 +267,14 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
-    ggml_tensor * gate = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
-    gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+    // split the down projection instead of concatenating the two normalized inputs
+    const int64_t n_embd = cur->ne[0];
+    ggml_tensor * down_cur = ggml_view_2d(ctx0, loop.ctrl_down[ctrl], n_embd, loop.ctrl_down[ctrl]->ne[1], loop.ctrl_down[ctrl]->nb[1], 0);
+    ggml_tensor * down_msg = ggml_view_2d(ctx0, loop.ctrl_down[ctrl], n_embd, loop.ctrl_down[ctrl]->ne[1], loop.ctrl_down[ctrl]->nb[1], n_embd*ggml_element_size(loop.ctrl_down[ctrl]));
+
+    ggml_tensor * gate = ggml_add(ctx0,
+            build_lora_mm(down_cur, ggml_rms_norm(ctx0, cur,     1e-6f)),
+            build_lora_mm(down_msg, ggml_rms_norm(ctx0, message, 1e-6f)));
 
     // both projections first, so that the elementwise tail is one run of nodes that backends can fuse
     ggml_tensor * gain   = build_lora_mm(loop.ctrl_gain[ctrl],   gate);
@@ -394,25 +400,25 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         const int64_t n_stream = (is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw)->ne[3];
         const int64_t n_kv     = rel_pos->ne[0];
 
-        ggml_tensor * sinks = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head, n_tokens);
+        ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
         // r and the sinks first, so that the bias table, its gather and the mask are one run of nodes that backends can fuse
         ggml_build_forward_expand(gf, Rcur);
         ggml_build_forward_expand(gf, sinks);
 
         // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
-        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+        // the table only needs the distances reachable by this batch plus one zero row for the sentinel
+        const int64_t n_extent = layer.attn_rel_bias->ne[1];
+        const int64_t n_table  = std::min(n_kv, n_extent);
+        ggml_tensor * table = ggml_view_2d(ctx0, layer.attn_rel_bias, layer.attn_rel_bias->ne[0], n_table, layer.attn_rel_bias->nb[1], 0);
+        table = ggml_mul_mat(ctx0, ggml_pad(ctx0, table, 0, 1, 0, 0), Rcur);
 
-        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        table = ggml_sub(ctx0, table, sinks);
         table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
 
         ggml_tensor * kq_b = ggml_get_rows(ctx0, table, rel_pos);
         kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
         kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
         cb(kq_b, "kq_b", il);
-
-        sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
 
         cur = build_attn(inp,
                 nullptr, nullptr, nullptr,
