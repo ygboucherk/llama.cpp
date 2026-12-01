@@ -539,6 +539,18 @@ void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * 
     }
 }
 
+void ggml_vec_situ_f32(const int n, float * y, const float * gate, const float * up, float beta, float lb) {
+    const float inv_beta = 1.0f/beta;
+    const float inv_lb   = lb > 0.0f ? 1.0f/lb : 0.0f;
+    for (int i = 0; i < n; ++i) {
+        const float g = gate[i];
+        const float u = up[i];
+        const float act    = beta*tanhf(g*inv_beta) / (1.0f + expf(-g));
+        const float act_up = lb > 0.0f ? lb*tanhf(u*inv_lb) : u;
+        y[i] = act*act_up;
+    }
+}
+
 #ifndef GGML_GELU_QUICK_FP16
 // computed in f32 without the fp16 table, which loses precision on f32 input
 void ggml_vec_gelu_quick_f32(const int n, float * y, const float * x) {

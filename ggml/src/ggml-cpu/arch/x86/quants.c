@@ -805,54 +805,54 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
-// 4 weight rows x 2 activation rows, Q2_0 x Q8_0.
-// Weight quants are unpacked once and reused by both activation rows.
-void ggml_gemm_q2_0_q8_0_4x2(int64_t ne00, const char * src0, size_t nb01,
-                             const char * const src1[2], float * const dst[2]) {
+// 2 weight rows x 4 activation rows, Q2_0 x Q8_0.
+// Each weight row is unpacked once per 4 activation rows, twice the reuse of a 4x2 tile.
+void ggml_gemm_q2_0_q8_0_2x4(int64_t ne00, const char * src0, size_t nb01,
+                             const char * const src1[4], float * const dst[4]) {
 #if defined(__AVX2__)
     const int nb = (int) (ne00 / QK2_0);
     GGML_ASSERT(ne00 % QK2_0 == 0);
-    GGML_ASSERT(ne00 / 32 <= 128);
 
-    const block_q8_0 * y0 = (const block_q8_0 *) src1[0];
-    const block_q8_0 * y1 = (const block_q8_0 *) src1[1];
-
-    __m256 acc[4][2];
-    for (int i = 0; i < 4; ++i) {
-        acc[i][0] = _mm256_setzero_ps();
-        acc[i][1] = _mm256_setzero_ps();
+    __m256 acc[2][4];
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            acc[i][j] = _mm256_setzero_ps();
+        }
     }
 
     for (int b = 0; b < nb; ++b) {
+        const block_q2_0 * x0 = (const block_q2_0 *) (src0 + 0*nb01) + b;
+        const block_q2_0 * x1 = (const block_q2_0 *) (src0 + 1*nb01) + b;
+        const float dx0 = GGML_CPU_FP16_TO_FP32(x0->d);
+        const float dx1 = GGML_CPU_FP16_TO_FP32(x1->d);
+
         for (int h = 0; h < 2; ++h) {
             const int yb = 2*b + h;
-            const __m256i yv0 = _mm256_loadu_si256((const __m256i *) y0[yb].qs);
-            const __m256i yv1 = _mm256_loadu_si256((const __m256i *) y1[yb].qs);
-            const __m256i ys0 = q2_0_sum_32_avx2(yv0);
-            const __m256i ys1 = q2_0_sum_32_avx2(yv1);
-            const float dy0 = GGML_CPU_FP16_TO_FP32(y0[yb].d);
-            const float dy1 = GGML_CPU_FP16_TO_FP32(y1[yb].d);
+            const __m256i v0 = q2_0_unpack_32_avx2(x0->qs + 8*h);
+            const __m256i v1 = q2_0_unpack_32_avx2(x1->qs + 8*h);
 
-            for (int i = 0; i < 4; ++i) {
-                const block_q2_0 * x = (const block_q2_0 *) (src0 + i*nb01) + b;
-                const __m256i v = q2_0_unpack_32_avx2(x->qs + 8*h);
-                const float dx = GGML_CPU_FP16_TO_FP32(x->d);
-                const __m256 p0 = q2_0_dot_32_avx2_pre(v, yv0, ys0);
-                const __m256 p1 = q2_0_dot_32_avx2_pre(v, yv1, ys1);
+            for (int j = 0; j < 4; ++j) {
+                const block_q8_0 * y = (const block_q8_0 *) src1[j] + yb;
+                const __m256i yv = _mm256_loadu_si256((const __m256i *) y->qs);
+                const __m256i ys = q2_0_sum_32_avx2(yv);
+                const float   dy = GGML_CPU_FP16_TO_FP32(y->d);
+                const __m256 p0 = q2_0_dot_32_avx2_pre(v0, yv, ys);
+                const __m256 p1 = q2_0_dot_32_avx2_pre(v1, yv, ys);
 #if defined(__FMA__)
-                acc[i][0] = _mm256_fmadd_ps(_mm256_set1_ps(dx*dy0), p0, acc[i][0]);
-                acc[i][1] = _mm256_fmadd_ps(_mm256_set1_ps(dx*dy1), p1, acc[i][1]);
+                acc[0][j] = _mm256_fmadd_ps(_mm256_set1_ps(dx0*dy), p0, acc[0][j]);
+                acc[1][j] = _mm256_fmadd_ps(_mm256_set1_ps(dx1*dy), p1, acc[1][j]);
 #else
-                acc[i][0] = _mm256_add_ps(acc[i][0], _mm256_mul_ps(_mm256_set1_ps(dx*dy0), p0));
-                acc[i][1] = _mm256_add_ps(acc[i][1], _mm256_mul_ps(_mm256_set1_ps(dx*dy1), p1));
+                acc[0][j] = _mm256_add_ps(acc[0][j], _mm256_mul_ps(_mm256_set1_ps(dx0*dy), p0));
+                acc[1][j] = _mm256_add_ps(acc[1][j], _mm256_mul_ps(_mm256_set1_ps(dx1*dy), p1));
 #endif
             }
         }
     }
 
-    for (int i = 0; i < 4; ++i) {
-        dst[0][i] = hsum_float_8(acc[i][0]);
-        dst[1][i] = hsum_float_8(acc[i][1]);
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            dst[j][i] = hsum_float_8(acc[i][j]);
+        }
     }
 #else
     GGML_UNUSED(ne00); GGML_UNUSED(src0); GGML_UNUSED(nb01);

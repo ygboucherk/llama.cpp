@@ -1594,6 +1594,7 @@ inline static void ggml_vec_geglu_bf16(const int n, ggml_bf16_t * y, const ggml_
 }
 
 void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * g);
+void ggml_vec_situ_f32(const int n, float * y, const float * gate, const float * up, float beta, float lb);
 
 inline static void ggml_vec_swiglu_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x, const ggml_fp16_t * g) {
     for (int i = 0; i < n; ++i) {

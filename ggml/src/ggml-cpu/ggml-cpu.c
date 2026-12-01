@@ -1636,11 +1636,11 @@ static void ggml_compute_forward_mul_mat_id_one_chunk_q2_0(
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
-            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += 2) {
-                const int64_t n1 = MIN(2, ir1_end - ir1);
+            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += 4) {
+                const int64_t n1 = MIN(4, ir1_end - ir1);
 
-                const char * src1_col[2] = { NULL, NULL };
-                float      * dst_col [2] = { NULL, NULL };
+                const char * src1_col[4] = { NULL, NULL, NULL, NULL };
+                float      * dst_col [4] = { NULL, NULL, NULL, NULL };
 
                 for (int j = 0; j < n1; ++j) {
                     const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + j);
@@ -1657,11 +1657,11 @@ static void ggml_compute_forward_mul_mat_id_one_chunk_q2_0(
                     dst_col[j] = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
                 }
 
-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += 4) {
-                    const int64_t n0 = MIN(4, ir0_end - ir0);
-                    if (n1 == 2 && n0 == 4) {
-                        float * d0[2] = { dst_col[0] + ir0, dst_col[1] + ir0 };
-                        ggml_gemm_q2_0_q8_0_4x2(ne00, src0_cur + ir0*nb01, nb01, src1_col, d0);
+                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += 2) {
+                    const int64_t n0 = MIN(2, ir0_end - ir0);
+                    if (n1 == 4 && n0 == 2) {
+                        float * d0[4] = { dst_col[0] + ir0, dst_col[1] + ir0, dst_col[2] + ir0, dst_col[3] + ir0 };
+                        ggml_gemm_q2_0_q8_0_2x4(ne00, src0_cur + ir0*nb01, nb01, src1_col, d0);
                     } else {
                         for (int j = 0; j < n1; ++j) {
                             for (int64_t i = 0; i < n0; ++i) {
@@ -1999,6 +1999,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_L2_NORM:
             {
                 ggml_compute_forward_l2_norm(params, tensor);
+            } break;
+        case GGML_OP_L2_CLIP:
+            {
+                ggml_compute_forward_l2_clip(params, tensor);
             } break;
         case GGML_OP_MUL_MAT:
             {
@@ -2480,6 +2484,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
                 case GGML_GLU_OP_SWIGLU_CLAMP:
+                case GGML_GLU_OP_SITU:
                     {
                         n_tasks = n_threads;
                     } break;
@@ -2494,6 +2499,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_RMS_NORM:
         case GGML_OP_RMS_NORM_BACK:
         case GGML_OP_L2_NORM:
+        case GGML_OP_L2_CLIP:
         case GGML_OP_GROUP_NORM:
         case GGML_OP_CONCAT:
         case GGML_OP_MUL_MAT:

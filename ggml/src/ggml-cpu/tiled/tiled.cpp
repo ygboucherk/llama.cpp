@@ -716,7 +716,18 @@ static void tiled_store_window(const float * buf, int n_src0, int n_src1, int bu
 // unpack and microtile are reused unchanged from mul_mat.
 
 // src0 rows per g group; finer than the TILED_TILE_K kernel tile so all threads stay busy at small ne01
-#define TILED_MMID_GROUP 64
+// src0 rows per window; escape hatch GGML_TILED_MMID_GROUP overrides (finer = more queue tasks)
+static int tiled_mmid_group(void) {
+    static int group = 0;
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        const char * env = getenv("GGML_TILED_MMID_GROUP");
+        group = env ? atoi(env) : 32;
+        if (group < 16) { group = 16; }
+        if (group > TILED_TILE_ROWS) { group = TILED_TILE_ROWS; }
+    });
+    return group;
+}
 
 // like tiled_store_window, but the dst columns are not contiguous: col_ptrs[j] points at the
 // start of dst column j, whose rows are contiguous (dim 0, nb0 == 4 bytes).
@@ -765,13 +776,13 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
     const int64_t ne00 = src0->ne[0];
     const int64_t ne01 = src0->ne[1];
 
-    const int64_t r_end = MIN(r + TILED_MMID_GROUP, ne01);
+    const int64_t r_end = MIN(r + tiled_mmid_group(), ne01);
     const int n_src0 = (int) (r_end - r);
 
     const size_t src0_bs = ggml_type_size(src0->type);
     const int64_t src0_stride = src0->nb[1] / src0_bs;
 
-    // the window is at most TILED_MMID_GROUP x TILED_TILE_K, so zero only that region of acc
+    // the window is at most tiled_mmid_group() x TILED_TILE_K, so zero only that region of acc
     for (int64_t i = 0; i < n_src0; i++) {
         memset(&ws->acc[i * TILED_TILE_ROWS], 0, nrows * sizeof(float));
     }
@@ -862,8 +873,8 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
     // this thread's workspace
     tiled_ws * ws = (tiled_ws *) (scratch + (size_t) ith * ggml_tiled_ws_size());
 
-    // groups of TILED_MMID_GROUP rows; rounded up, the window tail is clamped in the gemm
-    const int64_t ngroups = (ne01 + TILED_MMID_GROUP - 1) / TILED_MMID_GROUP;
+    // groups of tiled_mmid_group() rows; rounded up, the window tail is clamped in the gemm
+    const int64_t ngroups = (ne01 + tiled_mmid_group() - 1) / tiled_mmid_group();
     const int64_t nkwin   = (cne1 + TILED_TILE_K - 1) / TILED_TILE_K;
     const int64_t ntasks  = nkwin * ngroups;
 
@@ -890,7 +901,7 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
             rows_kidx = kidx;
         }
 
-        tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(dst, src0, src0_cur, g * TILED_MMID_GROUP, k, nrows, expert_rows, rows, ws);
+        tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(dst, src0, src0_cur, g * tiled_mmid_group(), k, nrows, expert_rows, rows, ws);
 
         if (ntasks <= nth) {
             break;
