@@ -1167,13 +1167,17 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
     const int64_t r_end = MIN(r + group, ne01);
     const int n_src0 = (int) (r_end - r);
 
+    // compact acc row stride: a full TILED_TILE_ROWS stride aliases the live columns into a few
+    // L1 sets, so the accumulator misses L1 between K slabs
+    const int acc_stride = (int) ((nrows + TILED_MICRO - 1) & ~(int64_t)(TILED_MICRO - 1));
+
     const size_t src0_bs = ggml_type_size(src0->type);
     const size_t src0_slab_bs = (TILED_TILE_K / ggml_blck_size(src0->type)) * src0_bs;
     const int64_t src0_stride = src0->nb[1] / src0_bs;
 
     // the window is at most group x nrows, so zero only that region of acc
     for (int64_t i = 0; i < n_src0; i++) {
-        memset(&ws->acc[i * TILED_TILE_ROWS], 0, nrows * sizeof(float));
+        memset(&ws->acc[i * acc_stride], 0, nrows * sizeof(float));
     }
 
     // scattered writeback: column m goes to its routed dst row; r * nb[0] is the window row offset
@@ -1215,10 +1219,10 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
                     tiled_unpack_src0(wbase, src0_stride, n0, &ws->src0, num_k);
                 }
                 tiled_repack_src0<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS && !tiled_vnni_active());
-                float * buf = ws->acc + (ir0 - r) * TILED_TILE_ROWS;
+                float * buf = ws->acc + (ir0 - r) * acc_stride;
                 for (int slab = 0; slab < num_k; slab++) {
                     const int nb = (slab == num_k - 1 && k_rem < TILED_TILE_K) ? k_rem / (int) ggml_blck_size(src0->type) : 0;
-                    tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, TILED_TILE_ROWS, nb);
+                    tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, acc_stride, nb);
                 }
             }
         }
@@ -1246,13 +1250,13 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
                 for (int64_t ir0 = r; ir0 < r_end; ir0 += TILED_MICRO) {
                     tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(ws->src0, ws->src1,
                         (int) (ir0 - r), (int) ir1, 1, 0,
-                        ws->acc, TILED_TILE_ROWS, nb);
+                        ws->acc, acc_stride, nb);
                 }
             }
         }
     }
 
-    tiled_store_window_scatter(ws->acc, n_src0, nrows, TILED_TILE_ROWS, col_ptrs);
+    tiled_store_window_scatter(ws->acc, n_src0, nrows, acc_stride, col_ptrs);
 }
 
 // one expert of MUL_MAT_ID: each k window's dispatched rows are pointed at by a per-window
