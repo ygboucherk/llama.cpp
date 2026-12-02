@@ -41,6 +41,7 @@ Run the CPU prefill benchmark:
 Notes:
 
 - The default thread count is the number of physical cores, not the logical CPU count: 10 on this 2 P + 8 E CPU, not 12. An SMT sibling adds little to these quantized GEMM kernels (both threads share the same vector units) and slows its sibling down. Measured pp512 with the IQ1_S model: `-t 10` about 27 t/s, `-t 12` about 22 t/s. Pass `-t 12` to override.
+- The default ubatch size is 1024. A larger ubatch gives each MoE expert more activation rows, which amortizes the weight unpack over more tokens: pp1024 measured about 27 t/s at `-ub 1024` vs about 22 t/s at `-ub 512`. Pass `-ub 512` to override.
 - `-DGGML_OPENMP=OFF` switches from the OpenMP runtime to the internal threadpool, which enables `--poll`, `--prio` and per-thread affinity.
 - The IQ1_S model is 7.22 GiB. On a 7.5 GiB machine, mmap page reclaim dominates the run-to-run spread, so use `-r 3` or more when comparing configurations.
 
