@@ -499,17 +499,21 @@ static void tiled_unpack_src0(const block_iq1_s * rows, int64_t row_stride, int 
                 const uint16_t hw = x.qh[ib];
                 tile->scales[s_off + ib] = (int32_t) (2 * ((hw >> 12) & 7) + 1);
                 const int8_t delta = (hw & 0x8000) ? -1 : 1;
+                // the 3 high bits of each grid index land at bits 8..10 of the table index, so one
+                // shift plus one mask replace the extract-shift-or per index
+                const int i0 = qs[0] | ((hw << 8) & 0x700);
+                const int i1 = qs[1] | ((hw << 5) & 0x700);
+                const int i2 = qs[2] | ((hw << 2) & 0x700);
+                const int i3 = qs[3] | ((hw >> 1) & 0x700);
 #if defined(__AVX2__)
                 // 4 grid entries fill one 256-bit register: 32 contiguous codes
-                const __m256i e = _mm256_set_epi64x(gridexp[qs[3] | (((hw >> 9) & 7) << 8)],
-                                                    gridexp[qs[2] | (((hw >> 6) & 7) << 8)],
-                                                    gridexp[qs[1] | (((hw >> 3) & 7) << 8)],
-                                                    gridexp[qs[0] | (((hw >> 0) & 7) << 8)]);
+                const __m256i e = _mm256_set_epi64x(gridexp[i3], gridexp[i2], gridexp[i1], gridexp[i0]);
                 _mm256_storeu_si256((__m256i *) &tile->q[q_off + 32 * ib],
                                     _mm256_add_epi8(e, _mm256_set1_epi8(delta)));
 #else
+                const int idx[4] = { i0, i1, i2, i3 };
                 for (int l = 0; l < 4; l++) {
-                    const uint64_t e = gridexp[qs[l] | (((hw >> (3 * l)) & 7) << 8)];
+                    const uint64_t e = gridexp[idx[l]];
                     for (int b = 0; b < 8; b++) {
                         (&tile->q[q_off + 32 * ib + 8 * l])[b] = (uint8_t) ((int) ((e >> (8 * b)) & 0xFF) + delta);
                     }
@@ -923,16 +927,17 @@ static int tiled_mmid_group_override(void) {
 }
 
 // The window is unpacked per task and the activation tile is rebuilt once per window, so wider
-// windows cut that rebuild; they also make each task longer. Aim for a few windows per thread.
+// windows cut that rebuild; they also make each task longer. Aim for one window per thread: the
+// staging of the routed activation rows is then paid once per thread instead of once per task.
 static int tiled_mmid_group(int64_t ne01, int nth) {
     const int group = tiled_mmid_group_override();
     if (group > 0) {
         return group;
     }
 
-    int64_t g = (ne01 + 3*nth - 1) / (3*nth);
+    int64_t g = (ne01 + nth - 1) / nth;
     g = (g + TILED_MICRO - 1) & ~(int64_t)(TILED_MICRO - 1);
-    g = std::min<int64_t>(std::max<int64_t>(g, 32), 128);
+    g = std::min<int64_t>(std::max<int64_t>(g, 32), TILED_TILE_ROWS);
 
     return (int) g;
 }

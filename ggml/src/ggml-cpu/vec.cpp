@@ -539,10 +539,63 @@ void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * 
     }
 }
 
+// tanh(x) = 1 - 2/(exp(2x) + 1)
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+static inline __m512 ggml_v_tanh_f32(__m512 x) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 two = _mm512_set1_ps(2.0f);
+    return _mm512_sub_ps(_mm512_div_ps(two, _mm512_add_ps(ggml_v_expf(_mm512_add_ps(x, x)), one)), one);
+}
+#elif defined(__AVX2__) && defined(__FMA__)
+static inline __m256 ggml_v_tanh_f32(__m256 x) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 two = _mm256_set1_ps(2.0f);
+    return _mm256_sub_ps(_mm256_div_ps(two, _mm256_add_ps(ggml_v_expf(_mm256_add_ps(x, x)), one)), one);
+}
+#endif
+
 void ggml_vec_situ_f32(const int n, float * y, const float * gate, const float * up, float beta, float lb) {
     const float inv_beta = 1.0f/beta;
     const float inv_lb   = lb > 0.0f ? 1.0f/lb : 0.0f;
-    for (int i = 0; i < n; ++i) {
+
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (lb > 0.0f) {
+        const __m512 vbeta  = _mm512_set1_ps(beta);
+        const __m512 vibeta = _mm512_set1_ps(inv_beta);
+        const __m512 vlb    = _mm512_set1_ps(lb);
+        const __m512 vilb   = _mm512_set1_ps(inv_lb);
+        const __m512 one    = _mm512_set1_ps(1.0f);
+        for (; i + 15 < n; i += 16) {
+            const __m512 g = _mm512_loadu_ps(gate + i);
+            const __m512 u = _mm512_loadu_ps(up + i);
+            // beta*tanh(g/beta)*sigmoid(g)
+            const __m512 sig = _mm512_div_ps(one, _mm512_add_ps(one, ggml_v_expf(_mm512_sub_ps(_mm512_setzero_ps(), g))));
+            const __m512 act = _mm512_mul_ps(_mm512_mul_ps(vbeta, ggml_v_tanh_f32(_mm512_mul_ps(g, vibeta))), sig);
+            const __m512 act_up = _mm512_mul_ps(vlb, ggml_v_tanh_f32(_mm512_mul_ps(u, vilb)));
+            _mm512_storeu_ps(y + i, _mm512_mul_ps(act, act_up));
+        }
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    if (lb > 0.0f) {
+        const __m256 vbeta  = _mm256_set1_ps(beta);
+        const __m256 vibeta = _mm256_set1_ps(inv_beta);
+        const __m256 vlb    = _mm256_set1_ps(lb);
+        const __m256 vilb   = _mm256_set1_ps(inv_lb);
+        const __m256 one    = _mm256_set1_ps(1.0f);
+        for (; i + 7 < n; i += 8) {
+            const __m256 g = _mm256_loadu_ps(gate + i);
+            const __m256 u = _mm256_loadu_ps(up + i);
+            // beta*tanh(g/beta)*sigmoid(g)
+            const __m256 sig = _mm256_div_ps(one, _mm256_add_ps(one, ggml_v_expf(_mm256_sub_ps(_mm256_setzero_ps(), g))));
+            const __m256 act = _mm256_mul_ps(_mm256_mul_ps(vbeta, ggml_v_tanh_f32(_mm256_mul_ps(g, vibeta))), sig);
+            const __m256 act_up = _mm256_mul_ps(vlb, ggml_v_tanh_f32(_mm256_mul_ps(u, vilb)));
+            _mm256_storeu_ps(y + i, _mm256_mul_ps(act, act_up));
+        }
+    }
+#endif
+
+    for (; i < n; ++i) {
         const float g = gate[i];
         const float u = up[i];
         const float act    = beta*tanhf(g*inv_beta) / (1.0f + expf(-g));

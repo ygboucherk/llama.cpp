@@ -4,6 +4,7 @@
 
 #include "ggml.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -902,14 +903,17 @@ static void tiled_run_microtile_avx(const tiled_tile_src0 & src0, const tiled_ti
 // version; it is memory-bound, so one version serves all of it.
 #if defined(__AVXVNNI__) && defined(__AVX2__) && !defined(__AVX512VNNI__)
 // escape hatch for benchmarking: GGML_TILED_VNNI256=0 forces the AVX2 path
+// this is read on every microtile call, so resolve it into a plain atomic: a std::call_once
+// guard here costs the TLS dance of the once machinery in the kernel's inner loop
 static bool tiled_vnni256_enabled(void) {
-    static bool enabled = true;
-    static std::once_flag flag;
-    std::call_once(flag, []() {
+    static std::atomic<int> state{-1}; // -1 unknown, 0 off, 1 on
+    int s = state.load(std::memory_order_relaxed);
+    if (s < 0) {
         const char * env = getenv("GGML_TILED_VNNI256");
-        enabled = env == NULL || atoi(env) != 0;
-    });
-    return enabled;
+        s = (env == NULL || atoi(env) != 0) ? 1 : 0;
+        state.store(s, std::memory_order_relaxed);
+    }
+    return s != 0;
 }
 #endif
 
