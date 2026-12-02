@@ -513,6 +513,8 @@ struct ggml_threadpool {
 
     // per-thread speed weight, refreshed at each MUL_MAT_ID
     float        thread_weight[GGML_MAX_N_THREADS];
+    // per-CPU SMT flag: the CPU's sibling is also used by this pool
+    int8_t       cpu_smt[GGML_MAX_N_THREADS];
 
     enum ggml_status ec;
 };
@@ -1735,7 +1737,8 @@ static void ggml_compute_forward_mul_mat_id(
     if (params->threadpool != NULL) {
         const int cpu       = ggml_get_current_cpu();
         const int core_type = ggml_get_current_core_type();
-        params->threadpool->thread_weight[ith] = ggml_tiled_thread_weight(cpu, core_type, nth);
+        const bool smt      = cpu >= 0 && cpu < GGML_MAX_N_THREADS && params->threadpool->cpu_smt[cpu];
+        params->threadpool->thread_weight[ith] = ggml_tiled_thread_weight(core_type, smt);
     }
 
     const enum ggml_type type = src0->type;
@@ -3543,6 +3546,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->prio             = tpp->prio;
         for (int j = 0; j < GGML_MAX_N_THREADS; j++) {
             threadpool->thread_weight[j] = 1.0f;
+            threadpool->cpu_smt[j]       = 0;
         }
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
@@ -3592,6 +3596,35 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         }
     }
 #endif // GGML_USE_OPENMP
+
+    // Mark the CPUs whose SMT sibling is also in the pool. With an explicit mask this follows
+    // the actual placement; without one, keep the thread-count heuristic.
+    {
+        bool active[GGML_MAX_N_THREADS] = { false };
+        bool any = false;
+        for (int j = 0; j < tpp->n_threads; j++) {
+            for (int c = 0; c < GGML_MAX_N_THREADS; c++) {
+                if (workers[j].cpumask[c]) {
+                    active[c] = true;
+                    any = true;
+                }
+            }
+        }
+        if (any) {
+            for (int c = 0; c < GGML_MAX_N_THREADS; c++) {
+                if (!active[c]) {
+                    continue;
+                }
+                const int sib = ggml_tiled_cpu_sibling(c);
+                threadpool->cpu_smt[c] = (sib >= 0 && active[sib]) ? 1 : 0;
+            }
+        } else {
+            const bool smt = tpp->n_threads > ggml_tiled_cpu_n_physical();
+            for (int c = 0; c < GGML_MAX_N_THREADS; c++) {
+                threadpool->cpu_smt[c] = (smt && ggml_tiled_cpu_sibling(c) >= 0) ? 1 : 0;
+            }
+        }
+    }
 
     return threadpool;
 }

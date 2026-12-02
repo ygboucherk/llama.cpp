@@ -13,8 +13,12 @@ size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst);
 // master switch (GGML_CPU_TILED_MM env), shared with the ggml-cpu plan
 bool ggml_tiled_matmul_enabled(void);
 
-// per-thread throughput weight for the MUL_MAT_ID row split
-float ggml_tiled_thread_weight(int cpu, int core_type, int nth);
+// per-thread throughput weight for the MUL_MAT_ID row split; smt = the thread's sibling is in the pool
+float ggml_tiled_thread_weight(int core_type, bool smt);
+
+// topology helpers for the threadpool SMT placement
+int ggml_tiled_cpu_sibling(int cpu);
+int ggml_tiled_cpu_n_physical(void);
 
 // tiled K-quant matmul; returns true if the op was computed here,
 // false to fall through to the stock path

@@ -19,6 +19,10 @@
 #include <string>
 #include <type_traits>
 
+#if defined(__SSE__)
+#include <xmmintrin.h>
+#endif
+
 #if defined(__linux__)
 #include <unistd.h>
 #endif
@@ -32,8 +36,30 @@
 struct tiled_cpu_topology {
     int    n_cpu      = 0;
     int    n_physical = 0;
-    int8_t smt[GGML_MAX_N_THREADS] = {};
+    int8_t sibling[GGML_MAX_N_THREADS] = {};
 };
+
+// thread_siblings_list is "a", "a-b" or "a,b,..."; return the first CPU other than cpu
+static int tiled_parse_sibling(const std::string & line, int cpu) {
+    size_t i = 0;
+    while (i < line.size()) {
+        while (i < line.size() && (line[i] < '0' || line[i] > '9')) {
+            i++;
+        }
+        if (i >= line.size()) {
+            break;
+        }
+        int v = 0;
+        while (i < line.size() && line[i] >= '0' && line[i] <= '9') {
+            v = v * 10 + (line[i] - '0');
+            i++;
+        }
+        if (v != cpu) {
+            return v;
+        }
+    }
+    return -1;
+}
 
 static const tiled_cpu_topology & tiled_topology(void) {
     static tiled_cpu_topology topo;
@@ -50,7 +76,7 @@ static const tiled_cpu_topology & tiled_topology(void) {
             if (!std::getline(f, line)) {
                 continue;
             }
-            topo.smt[cpu] = (line.find('-') != std::string::npos || line.find(',') != std::string::npos) ? 1 : 0;
+            topo.sibling[cpu] = (int8_t) tiled_parse_sibling(line, cpu);
             siblings.insert(line);
         }
         topo.n_physical = (int) siblings.size();
@@ -79,24 +105,42 @@ static const tiled_weight_params & tiled_weights(void) {
     return w;
 }
 
-float ggml_tiled_thread_weight(int cpu, int core_type, int nth) {
+float ggml_tiled_thread_weight(int core_type, bool smt) {
 #if defined(__linux__)
     if (core_type == 0x20) { // E-core
         return tiled_weights().e;
     }
     if (core_type == 0x40) { // P-core
-        const tiled_cpu_topology & topo = tiled_topology();
-        const bool smt = cpu >= 0 && cpu < GGML_MAX_N_THREADS && topo.smt[cpu];
-        if (smt && nth > topo.n_physical) {
+        if (smt) {
             return tiled_weights().smt;
         }
     }
 #else
-    UNUSED(cpu);
     UNUSED(core_type);
-    UNUSED(nth);
+    UNUSED(smt);
 #endif
     return tiled_weights().p;
+}
+
+int ggml_tiled_cpu_sibling(int cpu) {
+#if defined(__linux__)
+    const tiled_cpu_topology & topo = tiled_topology();
+    if (cpu < 0 || cpu >= topo.n_cpu) {
+        return -1;
+    }
+    return topo.sibling[cpu];
+#else
+    UNUSED(cpu);
+    return -1;
+#endif
+}
+
+int ggml_tiled_cpu_n_physical(void) {
+#if defined(__linux__)
+    return tiled_topology().n_physical;
+#else
+    return 0;
+#endif
 }
 
 // weighted row split is the default; set GGML_TILED_MMID_WEIGHTED=0 for equal windows.
@@ -674,19 +718,21 @@ static void tiled_unpack_src0(const block_iq1_m * rows, int64_t row_stride, int 
 // 256) is the number of real elements in the window's last 256-slab: partial slabs zero the
 // missing blocks so ragged K (e.g. down_exps with ne00 = 1152) accumulates zeros instead of
 // reading across row boundaries.
-static void tiled_unpack_src0(const block_q2_0 * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k, int k_rem = 0) {
+static void tiled_unpack_src0(const block_q2_0 * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k, int k_rem = 0, int nb = 0) {
     constexpr int NB = TILED_TILE_K / QK2_0; // 4 blocks per 256-slab
     const int qk_stride = num_k * TILED_TILE_K;
     const int nb_stride = NB * num_k;
     const int n_real = (k_rem > 0 ? k_rem : TILED_TILE_K) / QK2_0; // last-slab real blocks
     for (int slab = 0; slab < num_k; slab++) {
         const int slab_real = (slab == num_k - 1) ? n_real : NB;
+        // the microkernel skips the zero subblocks of a ragged last slab, do not write them
+        const int nb_eff = (slab == num_k - 1 && nb > 0) ? nb : NB;
         for (int r = 0; r < n_rows; r++) {
             const int d_off = slab * TILED_MICRO + r;
             const int q_off = r * qk_stride + slab * TILED_TILE_K;
             const int s_off = r * nb_stride + slab * NB;
             tile->d[d_off] = 1.0f;
-            for (int s = 0; s < NB; s++) {
+            for (int s = 0; s < nb_eff; s++) {
                 uint8_t * dst = &tile->q[q_off + s * QK2_0];
                 if (s < slab_real) {
                     // one 64-wide q2_0 block per subblock: 16 packed bytes -> 64 codes
@@ -935,7 +981,7 @@ static size_t ggml_tiled_ws_size(void) {
     if (!ggml_tiled_matmul_enabled()) {
         return 0;
     }
-    return TILED_WS_SLOT; // clean 512KB slot, rounded up from sizeof(tiled_ws)
+    return TILED_WS_SLOT; // exact per-thread workspace, rounded up to 64B
 }
 
 size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst) {
@@ -945,7 +991,7 @@ size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst) {
     if (dst->op == GGML_OP_MUL_MAT && dst->src[0]->type == GGML_TYPE_Q2_0) {
         return 0; // dense q2_0 still uses the vec_dot path
     }
-    return 64 + n_tasks * ggml_tiled_ws_size();  // 64 for alignment plus one 512KB slot per thread
+    return 64 + n_tasks * ggml_tiled_ws_size();  // 64 for alignment plus one workspace slot per thread
 }
 
 
@@ -975,6 +1021,22 @@ static void tiled_store_window(const float * buf, int n_src0, int n_src1, int bu
     for (; ri + 16 <= n_src0; ri += 16) {
         int rj = 0;
         for (; rj + 8 <= n_src1; rj += 8) {
+#if defined(__SSE__)
+            // 16x8 transpose as four 4x4 blocks, then one 16B store per dst column
+            for (int t = 0; t < 16; t += 4) {
+                for (int u = 0; u < 8; u += 4) {
+                    __m128 r0 = _mm_loadu_ps(&buf[(ri + t + 0) * buf_stride + rj + u]);
+                    __m128 r1 = _mm_loadu_ps(&buf[(ri + t + 1) * buf_stride + rj + u]);
+                    __m128 r2 = _mm_loadu_ps(&buf[(ri + t + 2) * buf_stride + rj + u]);
+                    __m128 r3 = _mm_loadu_ps(&buf[(ri + t + 3) * buf_stride + rj + u]);
+                    _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+                    _mm_storeu_ps(&dst[(ri + t) + (size_t) (rj + u + 0) * dst_stride], r0);
+                    _mm_storeu_ps(&dst[(ri + t) + (size_t) (rj + u + 1) * dst_stride], r1);
+                    _mm_storeu_ps(&dst[(ri + t) + (size_t) (rj + u + 2) * dst_stride], r2);
+                    _mm_storeu_ps(&dst[(ri + t) + (size_t) (rj + u + 3) * dst_stride], r3);
+                }
+            }
+#else
             float r[16][8];
             for (int t = 0; t < 16; t++) {
                 for (int u = 0; u < 8; u++) {
@@ -986,6 +1048,7 @@ static void tiled_store_window(const float * buf, int n_src0, int n_src1, int bu
                     dst[(ri + t) + (size_t) (rj + u) * dst_stride] = r[t][u];
                 }
             }
+#endif
         }
         // ragged j tail
         for (; rj < n_src1; rj++) {
@@ -1044,6 +1107,22 @@ static void tiled_store_window_scatter(const float * buf, int n_src0, int n_src1
     for (; ri + 16 <= n_src0; ri += 16) {
         int rj = 0;
         for (; rj + 8 <= n_src1; rj += 8) {
+#if defined(__SSE__)
+            // 16x8 transpose as four 4x4 blocks, then one 16B store per dst column
+            for (int t = 0; t < 16; t += 4) {
+                for (int u = 0; u < 8; u += 4) {
+                    __m128 r0 = _mm_loadu_ps(&buf[(ri + t + 0) * buf_stride + rj + u]);
+                    __m128 r1 = _mm_loadu_ps(&buf[(ri + t + 1) * buf_stride + rj + u]);
+                    __m128 r2 = _mm_loadu_ps(&buf[(ri + t + 2) * buf_stride + rj + u]);
+                    __m128 r3 = _mm_loadu_ps(&buf[(ri + t + 3) * buf_stride + rj + u]);
+                    _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+                    _mm_storeu_ps(&col_ptrs[rj + u + 0][ri + t], r0);
+                    _mm_storeu_ps(&col_ptrs[rj + u + 1][ri + t], r1);
+                    _mm_storeu_ps(&col_ptrs[rj + u + 2][ri + t], r2);
+                    _mm_storeu_ps(&col_ptrs[rj + u + 3][ri + t], r3);
+                }
+            }
+#else
             float r[16][8];
             for (int t = 0; t < 16; t++) {
                 for (int u = 0; u < 8; u++) {
@@ -1055,6 +1134,7 @@ static void tiled_store_window_scatter(const float * buf, int n_src0, int n_src1
                     col_ptrs[rj + u][ri + t] = r[t][u];
                 }
             }
+#endif
         }
         // ragged j tail
         for (; rj < n_src1; rj++) {
@@ -1114,6 +1194,7 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
         for (int64_t k0 = 0; k0 < ne00; k0 += k_extent) {
             const int kstart = (int) (k0 / TILED_TILE_K);
             const int k_rem = (int) MIN(TILED_TILE_K, ne00 - (k0 + (int64_t) (num_k - 1) * TILED_TILE_K));
+            const int nb_last = (k_rem < TILED_TILE_K) ? k_rem / (int) ggml_blck_size(src0->type) : 0;
             // activation: one 16-row band (nrows <= 16). Unpack the whole k_extent chunk (all
             // slabs) so each activation row is a long stream, then repack each slab in place
             if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0>) {
@@ -1129,14 +1210,15 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
                 const int n0 = (int) MIN(TILED_MICRO, r_end - ir0);
                 const B * wbase = (const B *) (src0_cur + ir0 * src0->nb[1] + kstart * src0_slab_bs);
                 if constexpr (std::is_same_v<B, block_q2_0>) {
-                    tiled_unpack_src0(wbase, src0_stride, n0, &ws->src0, num_k, k_rem);
+                    tiled_unpack_src0(wbase, src0_stride, n0, &ws->src0, num_k, k_rem, nb_last);
                 } else {
                     tiled_unpack_src0(wbase, src0_stride, n0, &ws->src0, num_k);
                 }
                 tiled_repack_src0<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS && !tiled_vnni_active());
                 float * buf = ws->acc + (ir0 - r) * TILED_TILE_ROWS;
                 for (int slab = 0; slab < num_k; slab++) {
-                    tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, TILED_TILE_ROWS);
+                    const int nb = (slab == num_k - 1 && k_rem < TILED_TILE_K) ? k_rem / (int) ggml_blck_size(src0->type) : 0;
+                    tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, TILED_TILE_ROWS, nb);
                 }
             }
         }
@@ -1145,8 +1227,9 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
         for (int64_t ib = 0; ib < ne00; ib += TILED_TILE_K) {
             const int kblk = (int) (ib / TILED_TILE_K);
             const int k_rem = (int) MIN(TILED_TILE_K, ne00 - ib);
+            const int nb = (k_rem < TILED_TILE_K) ? k_rem / (int) ggml_blck_size(src0->type) : 0;
             if constexpr (std::is_same_v<B, block_q2_0>) {
-                tiled_unpack_src0((const block_q2_0 *) (src0_cur + r * src0->nb[1] + kblk * src0_slab_bs), src0_stride, n_src0, &ws->src0, 1, k_rem);
+                tiled_unpack_src0((const block_q2_0 *) (src0_cur + r * src0->nb[1] + kblk * src0_slab_bs), src0_stride, n_src0, &ws->src0, 1, k_rem, nb);
             } else {
                 tiled_unpack_src0((const B *) (src0_cur + r * src0->nb[1] + kblk * src0_slab_bs), src0_stride, n_src0, &ws->src0, 1);
             }
@@ -1163,7 +1246,7 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
                 for (int64_t ir0 = r; ir0 < r_end; ir0 += TILED_MICRO) {
                     tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(ws->src0, ws->src1,
                         (int) (ir0 - r), (int) ir1, 1, 0,
-                        ws->acc, TILED_TILE_ROWS);
+                        ws->acc, TILED_TILE_ROWS, nb);
                 }
             }
         }
@@ -1407,6 +1490,7 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
                 for (int64_t ib = 0; ib < ne00; ib += TILE) {
                     const int kblk = (int) (ib / TILE);
                     const int k_rem = (int) MIN(TILE, ne00 - ib);
+                    const int nb = (k_rem < TILE) ? k_rem / (int) ggml_blck_size(src0->type) : 0;
                     tiled_unpack_src0((const B *) (src0_row + iir0 * nb01 + kblk * src0_slab_bs), src0_stride, n_src0, &ws->src0, 1);
                     tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS && !tiled_vnni_active());
                     if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0>) {
@@ -1421,7 +1505,7 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
                         for (int64_t ir0 = iir0; ir0 < iir0_end; ir0 += MICRO) {
                             tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(ws->src0, ws->src1,
                                 (int) (ir0 - iir0), (int) (ir1 - iir1), 1, 0,
-                                ws->acc, TILED_TILE_ROWS);
+                                ws->acc, TILED_TILE_ROWS, nb);
                         }
                     }
                 }
@@ -1510,23 +1594,32 @@ static void ggml_compute_forward_mul_mat_tiled_driver(
     int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
     int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
 
-    // Step down chunk size if too few chunks to saturate cores, minimum is microtile size
-    while (nchunk0 * nchunk1 < nth * 4 && chunk_size > 16) {
+    // escape hatch for benchmarking: GGML_TILED_SPLIT_TOK=1 keeps the old 2D split
+    static const bool split_tok = []() {
+        const char * env = getenv("GGML_TILED_SPLIT_TOK");
+        return env != NULL && atoi(env) != 0;
+    }();
+
+    // Step down chunk size only when the chunks cannot fill the threads, minimum is microtile size
+    const int64_t nchunk_target = split_tok ? (int64_t) nth * 4 : nth;
+    while (nchunk0 * nchunk1 < nchunk_target && chunk_size > 16) {
         chunk_size = chunk_size / 2;
         nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
         nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
     }
 
-    // Every src1 chunk re-reads and re-unpacks the whole src0 window, so split over src1 only
-    // when the src0 rows alone cannot fill the threads. One src1 chunk also keeps the smallest
-    // number of 256-token windows per src0 window.
-    // escape hatch for benchmarking: GGML_TILED_SPLIT_TOK=1 restores the src1 split
-    static const bool split_tok = []() {
-        const char * env = getenv("GGML_TILED_SPLIT_TOK");
-        return env != NULL && atoi(env) != 0;
-    }();
-    if (!split_tok && nchunk1 > 1 && nchunk0 >= 2*nth) {
-        nchunk1 = 1;
+    // Every src1 chunk re-reads and re-unpacks the whole src0 window. Prefer one src1 chunk
+    // and add only the token chunks needed to fill the threads.
+    if (!split_tok) {
+        if (nchunk0 >= nth) {
+            nchunk1 = 1;
+        } else {
+            nchunk1 = (nth + nchunk0 - 1) / nchunk0;
+            const int64_t nchunk1_max = (nr1 + chunk_size - 1) / chunk_size;
+            if (nchunk1 > nchunk1_max) {
+                nchunk1 = nchunk1_max;
+            }
+        }
     }
 
     // The number of elements in each chunk

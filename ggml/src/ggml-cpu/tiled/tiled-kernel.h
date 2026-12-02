@@ -22,7 +22,6 @@
 #define TILED_TILE_K    256 // one QK_K block
 #define TILED_TILE_ROWS 256 // max window rows, ragged at edges
 #define TILED_MICRO     16  // microtile edge (also the bsums code-sum granularity)
-#define TILED_WS_SLOT   (512 * 1024) // per-thread workspace slot, a clean 512KB (multiple of 64B)
 
 // src0 tile: weight side, shared by all formats.
 // scales/mins are sized for the max subblock count (SUBBLK=16);
@@ -61,7 +60,11 @@ struct tiled_ws {
     alignas(64) float acc[TILED_TILE_ROWS * TILED_TILE_ROWS];
 };
 
-static_assert(sizeof(tiled_ws) <= TILED_WS_SLOT, "tiled workspace exceeds the 512KB per-thread slot");
+// per-thread slot, rounded to 64B: the E-core clusters have 2MB of L2 for 4 threads, so do not
+// pad the slot past the workspace itself
+static constexpr size_t TILED_WS_SLOT = (sizeof(tiled_ws) + 63) & ~size_t(63);
+
+static_assert(sizeof(tiled_ws) <= TILED_WS_SLOT, "tiled workspace exceeds the per-thread slot");
 // the slot base is 64B-aligned and TILED_WS_SLOT is a multiple of 64B, so each per-thread slot
 // is 64B-aligned; these pin the tile fields and the acc buffer at aligned offsets within a slot
 static_assert(offsetof(tiled_ws, src0) % 64 == 0, "src0 not 64B-aligned in the workspace");
@@ -171,9 +174,11 @@ inline void tiled_unpk_tern8(const uint8_t * src, int8_t delta, uint8_t * dst) {
 // ACTBIAS (AVX2 only): the activation is pre-biased +128 by tiled_repack_src1,
 // num_k = K-blocks per row: the tile holds num_k slabs at row stride num_k*256
 // (Default case is num_k=1, 256x256 tiles, we go to longer num_k to improve memory bandwidth when num_rows is small)
+// nb limits the subblocks processed in the last K slab (0 = all). Only the fp-scale formats
+// can be ragged: q2_0 down_exps has K = 1152, so the last 256-slab has 2 of 4 real subblocks.
 template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS, bool FPSCALE = false>
 void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
-                         int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
+                         int i0, int j0, int num_k, int slab, float * buf, int buf_stride, int nb = 0);
 
 // Optional repack, if profitable for the kernel.
 // Repacks one 16-row band of src1 codes, called by driver as we reach each 16-row band in outer loop
