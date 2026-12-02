@@ -411,8 +411,8 @@ static void inkling2_conv(const struct ggml_compute_params * params,
 }
 
 // depth mix: rms_norm(cur) + cached prefix -> scores -> softmax -> weighted sum
-static constexpr int INKLING2_MIX_MAX_STATES  = 4;
-static constexpr int INKLING2_MIX_MAX_QUERIES = 3;
+static constexpr int INKLING2_MIX_MAX_STATES  = 5;
+static constexpr int INKLING2_MIX_MAX_QUERIES = 4;
 
 static bool inkling2_match_mix(const struct ggml_cgraph * cgraph, int i) {
     const int out = i + 7;
