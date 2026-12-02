@@ -446,138 +446,122 @@ static void inkling2_mix(const struct ggml_compute_params * params,
     }
 }
 
-// expert combine: out = sum_i down[:,i,:] * scale[i,:] * weight[i,:]
-// down is the MoE down-projection MUL_MAT_ID output [n_embd, n_expert, n_tokens], the
-// per-expert scale and the router weights are both [1, n_expert, n_tokens] and broadcast over
-// n_embd. The graph emits two MULs, then a contiguous-view chain and n_expert-1 ADDs; the
-// whole chain is a single strided read of `down` plus a reduction over the expert axis.
-// MUL MUL VIEW*ne ADD*(ne-1); the output is the final ADD.
+// expert combine: out = sum_i weighted[:,i,:], where weighted is the down projection after the
+// per-expert scale and the router weights, [n_embd, n_expert, n_tokens]. The graph emits one
+// contiguous view per expert and n_expert-1 adds; the views are no-ops, so the whole chain is a
+// single read of `weighted` plus one store. Only the adds are folded and they are summed in the
+// same order, so the result is bit identical to the unfused chain.
+// VIEW*ne ADD*(ne-1); the output is the final ADD.
 static constexpr int INKLING2_COMBINE_MAX_EXPERTS = 64;
 
 static bool inkling2_match_combine(const struct ggml_cgraph * cgraph, int i, int & n_nodes,
-                                   const struct ggml_tensor * & down,
-                                   const struct ggml_tensor * & scale_s,
-                                   const struct ggml_tensor * & weights,
+                                   const struct ggml_tensor * & weighted,
                                    int64_t & n_expert_used,
                                    struct ggml_tensor * & dst) {
-    const int max_nodes = 2 + INKLING2_COMBINE_MAX_EXPERTS + (INKLING2_COMBINE_MAX_EXPERTS - 1);
-    if (i + 1 >= cgraph->n_nodes) {
+    const struct ggml_tensor * first = cgraph->nodes[i];
+    if (first->op != GGML_OP_ADD || first->src[0] == nullptr || first->src[1] == nullptr ||
+        first->src[0]->op != GGML_OP_VIEW || first->src[1]->op != GGML_OP_VIEW) {
         return false;
     }
 
-    const struct ggml_tensor * scaled   = cgraph->nodes[i + 0];
-    const struct ggml_tensor * weighted = cgraph->nodes[i + 1];
-
-    if (scaled->op != GGML_OP_MUL || weighted->op != GGML_OP_MUL || weighted->src[0] != scaled) {
+    weighted = first->src[0]->view_src;
+    if (weighted == nullptr || first->src[1]->view_src != weighted) {
         return false;
     }
 
-    down    = scaled->src[0];
-    scale_s = scaled->src[1];
-    weights = weighted->src[1];
-
-    const int64_t n_exp = down->ne[1];
+    const int64_t n_exp = weighted->ne[1];
     if (n_exp < 2 || n_exp > INKLING2_COMBINE_MAX_EXPERTS) {
         return false;
     }
     n_expert_used = n_exp;
 
-    // the down matmul output, both MULs and the weight tensors are F32, laid out as expected
-    if (down->op != GGML_OP_MUL_MAT_ID || down->type != GGML_TYPE_F32 || !ggml_is_contiguous(down)) {
-        return false;
-    }
-    if (scaled->type != GGML_TYPE_F32 || scaled->ne[1] != n_exp ||
-        weighted->type != GGML_TYPE_F32 || weighted->ne[1] != n_exp ||
-        scaled->ne[0] != down->ne[0] || scaled->ne[2] != down->ne[2] ||
-        weighted->ne[0] != down->ne[0] || weighted->ne[2] != down->ne[2]) {
-        return false;
-    }
-    if (scale_s->type != GGML_TYPE_F32 || scale_s->ne[0] != 1 || scale_s->ne[1] != n_exp || scale_s->ne[2] != down->ne[2] ||
-        weights->type != GGML_TYPE_F32 || weights->ne[0] != 1 || weights->ne[1] != n_exp || weights->ne[2] != down->ne[2]) {
+    // the source is the combine input, a contiguous F32 [n_embd, n_expert, n_tokens]
+    if (weighted->type != GGML_TYPE_F32 || !ggml_is_contiguous(weighted) || weighted->ne[0] < 1) {
         return false;
     }
 
-    // op sequence: MUL MUL VIEW*ne ADD*(ne-1); output is the final ADD
-    enum ggml_op ops[max_nodes];
-    int idxs[max_nodes];
-    int n = 0;
-    ops[n++] = GGML_OP_MUL;
-    ops[n++] = GGML_OP_MUL;
-    for (int k = 0; k < n_exp; ++k) {
-        ops[n++] = GGML_OP_VIEW;
+    const int64_t n_embd = weighted->ne[0];
+    const int64_t n_tok  = weighted->ne[2];
+
+    // every operand must be the expert slice at its own index, so the fold sums in index order
+    auto is_slice = [&](const struct ggml_tensor * v, int64_t k) {
+        return v != nullptr && v->op == GGML_OP_VIEW && v->view_src == weighted &&
+            v->type == GGML_TYPE_F32 && v->ne[0] == n_embd && v->ne[1] == n_tok &&
+            v->nb[0] == sizeof(float) &&
+            (size_t) ((const char *) v->data - (const char *) weighted->data) == (size_t) k * weighted->nb[1];
+    };
+    if (!is_slice(first->src[0], 0) || !is_slice(first->src[1], 1)) {
+        return false;
     }
-    for (int k = 1; k < n_exp; ++k) {
-        ops[n++] = GGML_OP_ADD;
-    }
+
+    // op sequence: ADD*(ne-1); the output is the final ADD
+    const int n = (int) (n_exp - 1);
+    enum ggml_op ops[INKLING2_COMBINE_MAX_EXPERTS];
+    int idxs[INKLING2_COMBINE_MAX_EXPERTS];
     for (int j = 0; j < n; ++j) {
+        ops[j]  = GGML_OP_ADD;
         idxs[j] = i + j;
     }
 
-    // the views must all be 2D slices of `weighted`, one per expert
-    for (int k = 0; k < n_exp; ++k) {
-        const struct ggml_tensor * v = cgraph->nodes[i + 2 + k];
-        if (v->op != GGML_OP_VIEW || v->view_src != weighted ||
-            v->ne[0] != down->ne[0] || v->ne[1] != down->ne[2] || v->nb[0] != sizeof(float)) {
+    for (int j = 1; j < n; ++j) {
+        const struct ggml_tensor * a = cgraph->nodes[i + j];
+        if (a->src[0] != cgraph->nodes[i + j - 1] || !is_slice(a->src[1], j + 1)) {
             return false;
         }
     }
 
-    const int out = i + 2 * n_exp; // final ADD index
+    const int out = i + n - 1;
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, &out, 1)) {
         return false;
     }
 
     dst = cgraph->nodes[out];
     if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
-        dst->ne[0] != down->ne[0] || dst->ne[1] != down->ne[2]) {
+        dst->ne[0] != n_embd || dst->ne[1] != n_tok) {
         return false;
     }
 
-    n_nodes = n;
+    // nodes to skip: the chain length minus one, as for every other fusion here, so that the
+    // node after the chain is still computed
+    GGML_ASSERT(n == out - i + 1);
+    n_nodes = out - i;
     return true;
 }
 
 static void inkling2_combine(const struct ggml_compute_params * params,
-                             const struct ggml_tensor * down,
-                             const struct ggml_tensor * scale_s,
-                             const struct ggml_tensor * weights,
+                             const struct ggml_tensor * weighted,
                              const int64_t n_expert_used,
                              struct ggml_tensor * dst) {
-    const int64_t n_embd = down->ne[0];
-    const int64_t n_tok  = down->ne[2];
+    const int64_t n_embd = weighted->ne[0];
+    const int64_t n_tok  = weighted->ne[2];
     const int64_t n_exp  = n_expert_used;
 
     const int64_t dr = (n_tok + params->nth - 1) / params->nth;
     const int64_t t0 = dr * params->ith;
     const int64_t t1 = MIN(t0 + dr, n_tok);
 
-    const float * d = (const float *) down->data;
-    const float * s = (const float *) scale_s->data;
-    const float * w = (const float *) weights->data;
+    const float * w = (const float *) weighted->data;
     float       * y = (float *) dst->data;
 
+    // `weighted` is the input of the folded chain, so it is live here and cannot alias `dst`
     for (int64_t t = t0; t < t1; ++t) {
-        const float * dt = d + t * n_embd * n_exp;
-        const float * st = s + t * n_exp;
-        const float * wt = w + t * n_exp;
+        const float * wt = w + t * n_embd * n_exp;
         float       * yt = y + t * n_embd;
 
         int64_t n = 0;
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__)
         for (; n + 7 < n_embd; n += 8) {
-            __m256 acc = _mm256_setzero_ps();
-            for (int64_t k = 0; k < n_exp; ++k) {
-                const float sw = st[k] * wt[k];
-                const __m256 p = _mm256_loadu_ps(dt + n + k * n_embd);
-                acc = _mm256_fmadd_ps(p, _mm256_set1_ps(sw), acc);
+            __m256 acc = _mm256_loadu_ps(wt + n);
+            for (int64_t k = 1; k < n_exp; ++k) {
+                acc = _mm256_add_ps(acc, _mm256_loadu_ps(wt + n + k * n_embd));
             }
             _mm256_storeu_ps(yt + n, acc);
         }
 #endif
         for (; n < n_embd; ++n) {
-            float acc = 0.0f;
-            for (int64_t k = 0; k < n_exp; ++k) {
-                acc += dt[n + k * n_embd] * st[k] * wt[k];
+            float acc = wt[n];
+            for (int64_t k = 1; k < n_exp; ++k) {
+                acc = acc + wt[n + k * n_embd];
             }
             yt[n] = acc;
         }
@@ -678,15 +662,13 @@ extern "C" int ggml_cpu_try_fuse_inkling2(const struct ggml_cgraph * cgraph, int
 
     const struct ggml_tensor * node = cgraph->nodes[node_n];
 
-    if (node->op == GGML_OP_MUL) {
+    if (node->op == GGML_OP_ADD) {
         int n_nodes = 0;
-        const struct ggml_tensor * down;
-        const struct ggml_tensor * scale_s;
-        const struct ggml_tensor * weights;
+        const struct ggml_tensor * weighted;
         int64_t n_expert_used;
         struct ggml_tensor * dst;
-        if (inkling2_match_combine(cgraph, node_n, n_nodes, down, scale_s, weights, n_expert_used, dst)) {
-            inkling2_combine(params, down, scale_s, weights, n_expert_used, dst);
+        if (inkling2_match_combine(cgraph, node_n, n_nodes, weighted, n_expert_used, dst)) {
+            inkling2_combine(params, weighted, n_expert_used, dst);
             return n_nodes;
         }
     }
