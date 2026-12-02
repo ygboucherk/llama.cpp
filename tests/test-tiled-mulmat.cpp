@@ -694,8 +694,14 @@ int main(int argc, char ** argv) {
     test_matmul(backend, 256, 512, 256, GGML_TYPE_IQ3_S);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_IQ1_S);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_IQ1_M);
+    test_matmul(backend, 256, 512, 256, GGML_TYPE_Q8_0);
     test_mul_mat_id(backend,  256,  256,   2, 8, 1,  64, GGML_TYPE_Q4_K);  // single block, cne1 = 256
     test_mul_mat_id(backend,  512,  300,   4, 2, 1, 150, GGML_TYPE_IQ2_XXS); // iq type, imatrix quant
+    // q2_0 is the only type with ragged K (K % 64 == 0); the last slab is partial
+    test_mul_mat_id(backend, 1152,  256,   8, 8, 1,  64, GGML_TYPE_Q2_0);  // K = 4.5 slabs, standard path
+    test_mul_mat_id(backend, 1152,  256,   8, 2, 1,  16, GGML_TYPE_Q2_0);  // K = 4.5 slabs, narrow path
+    test_mul_mat_id(backend,  320,  256,   4, 2, 1,  16, GGML_TYPE_Q2_0);  // K = 1.25 slabs, narrow path
+    test_mul_mat_id(backend,  128,  256,   4, 2, 1,  16, GGML_TYPE_Q2_0);  // K = 0.5 slab, narrow path
 
     if (run_fuzz) {
         printf("Running fuzz tests.\n");
@@ -748,7 +754,7 @@ int main(int argc, char ** argv) {
         test_matmul(backend, 513, 1024, 513, GGML_TYPE_Q6_K);
         test_matmul(backend, 17, 512, 257, GGML_TYPE_Q6_K);
 
-        // MUL_MAT_ID (MoE): K = reduction (tiled gate needs K % 256 == 0), R = output rows per expert,
+        // MUL_MAT_ID (MoE): K = reduction (tiled needs K % 256 == 0, except q2_0 with K % 64 == 0), R = output rows per expert,
         // k = top-k slots, b_slots = b rows (1 = broadcast MoE, k = i11-diverse gather), cne1 = k*batch/E
         test_mul_mat_id(backend,  512,  300,   4, 2, 1, 150, GGML_TYPE_Q4_K);  // ragged R, broadcast, cne1 = 75
         test_mul_mat_id(backend,  512,  256,   4, 2, 2, 150, GGML_TYPE_Q5_K);  // i11-diverse gather, HAS_MIN
@@ -825,7 +831,7 @@ int main(int argc, char ** argv) {
             print_bench_table(shapes[s].M, shapes[s].N, shapes[s].K, rows, n_types);
         }
 
-        // MUL_MAT_ID (MoE): K must be a multiple of 256 (the tiled slab). cne1 = k*batch/E.
+        // MUL_MAT_ID (MoE): K must be a multiple of 256 for the tiled types below (q2_0 allows K % 64). cne1 = k*batch/E.
         struct { int64_t K, R, E, k, b_slots, batch; } mmid_shapes[] = {
             { 1024, 1024,  8,   8, 1,    1 },  // cne1 = 1, single-token decode
             { 1024, 1024,  4,   2, 1,   16 },  // cne1 = 8, narrow path

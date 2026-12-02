@@ -9288,6 +9288,75 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     }
 }
 
+#if defined(__AVX2__)
+static inline void ggml_fa_transpose8x8_ps(__m256 r[8]) {
+    const __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]);
+    const __m256 t1 = _mm256_unpackhi_ps(r[0], r[1]);
+    const __m256 t2 = _mm256_unpacklo_ps(r[2], r[3]);
+    const __m256 t3 = _mm256_unpackhi_ps(r[2], r[3]);
+    const __m256 t4 = _mm256_unpacklo_ps(r[4], r[5]);
+    const __m256 t5 = _mm256_unpackhi_ps(r[4], r[5]);
+    const __m256 t6 = _mm256_unpacklo_ps(r[6], r[7]);
+    const __m256 t7 = _mm256_unpackhi_ps(r[6], r[7]);
+
+    const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+    r[0] = _mm256_permute2f128_ps(s0, s4, 0x20);
+    r[1] = _mm256_permute2f128_ps(s1, s5, 0x20);
+    r[2] = _mm256_permute2f128_ps(s2, s6, 0x20);
+    r[3] = _mm256_permute2f128_ps(s3, s7, 0x20);
+    r[4] = _mm256_permute2f128_ps(s0, s4, 0x31);
+    r[5] = _mm256_permute2f128_ps(s1, s5, 0x31);
+    r[6] = _mm256_permute2f128_ps(s2, s6, 0x31);
+    r[7] = _mm256_permute2f128_ps(s3, s7, 0x31);
+}
+#endif
+
+static inline void ggml_fa_pack_k8_f32(const float * src[8], float * dst, int64_t dst_stride) {
+#if defined(__AVX2__)
+    __m256 r[8];
+    for (int i = 0; i < 8; ++i) {
+        r[i] = _mm256_loadu_ps(src[i]);
+    }
+    ggml_fa_transpose8x8_ps(r);
+    for (int i = 0; i < 8; ++i) {
+        _mm256_storeu_ps(dst + i*dst_stride, r[i]);
+    }
+#else
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 8; ++j) {
+            dst[i*dst_stride + j] = src[j][i];
+        }
+    }
+#endif
+}
+
+static inline void ggml_fa_pack_k8_f16(const ggml_fp16_t * src[8], float * dst, int64_t dst_stride) {
+#if defined(__AVX2__) && defined(__F16C__)
+    __m256 r[8];
+    for (int i = 0; i < 8; ++i) {
+        r[i] = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) src[i]));
+    }
+    ggml_fa_transpose8x8_ps(r);
+    for (int i = 0; i < 8; ++i) {
+        _mm256_storeu_ps(dst + i*dst_stride, r[i]);
+    }
+#else
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 8; ++j) {
+            dst[i*dst_stride + j] = GGML_CPU_FP16_TO_FP32(src[j][i]);
+        }
+    }
+#endif
+}
+
 static void ggml_compute_forward_flash_attn_ext_tiled(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9466,7 +9535,38 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
             // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
-            for (int tk = 0; tk < kv_tile; tk++) {
+            int tk = 0;
+            for (; tk + 8 <= kv_tile; tk += 8) {
+                const char * krow[8];
+                for (int r = 0; r < 8; ++r) {
+                    krow[r] = (const char *)k->data + kv_row(ic + tk + r)*nbk1 + ik2*nbk2 + ik3*nbk3;
+                }
+                int64_t dk = 0;
+                for (; dk + 8 <= DK; dk += 8) {
+                    if (kv_type == GGML_TYPE_F16) {
+                        const ggml_fp16_t * src[8];
+                        for (int r = 0; r < 8; ++r) {
+                            src[r] = (const ggml_fp16_t *) (krow[r] + dk*sizeof(ggml_fp16_t));
+                        }
+                        ggml_fa_pack_k8_f16(src, K_f32 + dk*KV_TILE_SZ + tk, KV_TILE_SZ);
+                    } else {
+                        const float * src[8];
+                        for (int r = 0; r < 8; ++r) {
+                            src[r] = (const float *) (krow[r] + dk*sizeof(float));
+                        }
+                        ggml_fa_pack_k8_f32(src, K_f32 + dk*KV_TILE_SZ + tk, KV_TILE_SZ);
+                    }
+                }
+                for (; dk < DK; ++dk) {
+                    for (int r = 0; r < 8; ++r) {
+                        const float v = kv_type == GGML_TYPE_F16
+                            ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) krow[r])[dk])
+                            : ((const float *) krow[r])[dk];
+                        K_f32[dk * KV_TILE_SZ + tk + r] = v;
+                    }
+                }
+            }
+            for (; tk < kv_tile; ++tk) {
                 const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
                 if (kv_type == GGML_TYPE_F16) {
                     const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;
