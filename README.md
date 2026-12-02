@@ -1,5 +1,48 @@
 # llama.cpp
 
+## Build (CPU, icx/icpx)
+
+This is the build used for the CPU runs in this repo: Intel oneAPI `icpx`, native ISA, OpenMP on.
+
+```sh
+# once per shell: puts icx/icpx and the oneAPI runtime libs on PATH and LD_LIBRARY_PATH
+source /opt/intel/oneapi/setvars.sh
+
+cmake -B build-cpu-icx \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=icx \
+    -DCMAKE_CXX_COMPILER=icpx \
+    -DGGML_NATIVE=ON \
+    -DGGML_OPENMP=ON
+cmake --build build-cpu-icx --target llama-cli llama-bench -j "$(nproc)"
+```
+
+`-DGGML_NATIVE=ON` targets the host CPU. On Alder Lake this enables AVX2, FMA, BMI2 and AVX-VNNI, and no AVX-512, so P-cores and E-cores run the same code.
+
+If you build outside the oneAPI shell, the link and run steps need the compiler runtime directory, otherwise you get `libsvml.so: cannot open shared object file`:
+
+```sh
+export LIBRARY_PATH=/opt/intel/oneapi/compiler/<version>/lib:$LIBRARY_PATH
+export LD_LIBRARY_PATH=/opt/intel/oneapi/compiler/<version>/lib:$LD_LIBRARY_PATH
+```
+
+Run a prompt:
+
+```sh
+./build-cpu-icx/bin/llama-cli -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p "What is the capital of France?" -n 48 -t 12 -ngl 0 -c 1024 -st
+```
+
+Run the CPU prefill benchmark:
+
+```sh
+./build-cpu-icx/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p 512 -n 0 -t 12 -r 1 -ngl 0
+```
+
+Notes:
+
+- `-DGGML_OPENMP=OFF` switches from the OpenMP runtime to the internal threadpool, which enables `--poll`, `--prio` and per-thread affinity.
+- The IQ1_S model is 7.22 GiB. On a 7.5 GiB machine, mmap page reclaim dominates the run-to-run spread, so use `-r 3` or more when comparing configurations.
+
 > [!NOTE]
 > **This fork: faster Inkling 2 on CUDA.** Branch `inkling2-speed` is upstream master plus four commits that make
 > Inkling 2 Mini run faster on NVIDIA GPUs: the depth states are normalized once per block, and the model's small glue
