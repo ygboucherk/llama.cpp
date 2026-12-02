@@ -99,10 +99,15 @@ float ggml_tiled_thread_weight(int cpu, int core_type, int nth) {
     return tiled_weights().p;
 }
 
+// weighted row split is the default; set GGML_TILED_MMID_WEIGHTED=0 for equal windows.
+// GGML_TILED_MMID_GROUP also selects the equal-window path.
 static bool tiled_mmid_weighted_enabled(void) {
     static const bool enabled = []() {
+        if (getenv("GGML_TILED_MMID_GROUP") != NULL) {
+            return false;
+        }
         const char * env = getenv("GGML_TILED_MMID_WEIGHTED");
-        return env != NULL && atoi(env) != 0;
+        return env == NULL || atoi(env) != 0;
     }();
     return enabled;
 }
