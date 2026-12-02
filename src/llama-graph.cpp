@@ -2674,7 +2674,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     if (env_fused == nullptr || atoi(env_fused) != 0) {
                         const char * env_q8 = getenv("GGML_SITU_Q8_0");
                         const bool situ_q8 = env_q8 == nullptr || atoi(env_q8) != 0;
-                        if (situ_q8 && down_exps && down_exps->type == GGML_TYPE_Q2_0 && hdmd == nullptr) {
+                        // q8_0 activations are what the down projection consumes for these types, so
+                        // quantising here avoids a second pass over the f32 activation
+                        const bool down_q8 = down_exps != nullptr &&
+                            (down_exps->type == GGML_TYPE_Q2_0 || down_exps->type == GGML_TYPE_NVFP4);
+                        if (situ_q8 && down_q8 && hdmd == nullptr) {
                             cur = ggml_situ_split_q8_0(ctx0, cur, up, beta, lb);
                         } else {
                             cur = ggml_situ_split(ctx0, cur, up, beta, lb);

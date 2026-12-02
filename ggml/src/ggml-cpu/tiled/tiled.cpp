@@ -1375,6 +1375,18 @@ static void ggml_compute_forward_mul_mat_tiled_driver(
         nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
     }
 
+    // Every src1 chunk re-reads and re-unpacks the whole src0 window, so split over src1 only
+    // when the src0 rows alone cannot fill the threads. One src1 chunk also keeps the smallest
+    // number of 256-token windows per src0 window.
+    // escape hatch for benchmarking: GGML_TILED_SPLIT_TOK=1 restores the src1 split
+    static const bool split_tok = []() {
+        const char * env = getenv("GGML_TILED_SPLIT_TOK");
+        return env != NULL && atoi(env) != 0;
+    }();
+    if (!split_tok && nchunk1 > 1 && nchunk0 >= 2*nth) {
+        nchunk1 = 1;
+    }
+
     // The number of elements in each chunk
     const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
     const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
