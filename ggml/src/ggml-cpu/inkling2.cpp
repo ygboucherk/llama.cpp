@@ -13,26 +13,44 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <type_traits>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
+static bool inkling2_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (!a->data || !b->data) {
+        return false;
+    }
+    const char * a0 = (const char *) a->data;
+    const char * a1 = a0 + ggml_nbytes(a);
+    const char * b0 = (const char *) b->data;
+    const char * b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
 // relative-position bias: table [n_rel, n_table + 1] x r [n_rel, n_head, n_tokens], gathered by
 // distance into kq_b [n_kv, n_tokens/n_stream, n_head, n_stream]. The projected table stays in
 // the kernel: only the gathered bias is written, its two layout transposes are skipped.
-// MUL_MAT [SUB] PERMUTE CONT GET_ROWS RESHAPE PERMUTE CONT; the SUB is the optional sink row.
-static bool inkling2_match_relbias(const struct ggml_cgraph * cgraph, int i, int & n_nodes) {
-    static const enum ggml_op chain[8] = { GGML_OP_MUL_MAT, GGML_OP_SUB, GGML_OP_PERMUTE, GGML_OP_CONT,
-                                           GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_CONT };
+// MUL_MAT [SUB] PERMUTE CONT GET_ROWS RESHAPE PERMUTE CONT [CPY(mask -> F32) ADD [CPY(-> F16)]];
+// the SUB is the optional sink row.
+static bool inkling2_match_relbias(const struct ggml_cgraph * cgraph, int i, int & n_nodes,
+                                   const struct ggml_tensor * & mask) {
+    static const enum ggml_op chain_sub[8] = { GGML_OP_MUL_MAT, GGML_OP_SUB, GGML_OP_PERMUTE, GGML_OP_CONT,
+                                              GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_CONT };
+    static const enum ggml_op chain_nosub[7] = { GGML_OP_MUL_MAT, GGML_OP_PERMUTE, GGML_OP_CONT,
+                                                GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_CONT };
+
+    mask = nullptr;
 
     const bool has_sub = i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SUB &&
                          cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i];
     const int  off     = has_sub ? 1 : 0;
-    const int  out     = i + 6 + off;
+    const int  kq_b_idx = i + 6 + off;
 
-    if (out >= cgraph->n_nodes ||
-        !ggml_can_fuse_subgraph(cgraph, i, 7 + off, chain + (has_sub ? 0 : 1), &out, 1)) {
+    if (kq_b_idx >= cgraph->n_nodes ||
+        !ggml_can_fuse_subgraph(cgraph, i, has_sub ? 8 : 7, has_sub ? chain_sub : chain_nosub, &kq_b_idx, 1)) {
         return false;
     }
 
@@ -42,7 +60,7 @@ static bool inkling2_match_relbias(const struct ggml_cgraph * cgraph, int i, int
     const struct ggml_tensor * rows  = cgraph->nodes[i + 3 + off];
     const struct ggml_tensor * res   = cgraph->nodes[i + 4 + off];
     const struct ggml_tensor * perm1 = cgraph->nodes[i + 5 + off];
-    const struct ggml_tensor * dst   = cgraph->nodes[i + 6 + off];
+    const struct ggml_tensor * kq_b  = cgraph->nodes[kq_b_idx];
 
     if (ggml_get_op_params_i32(perm0, 0) != 1 || ggml_get_op_params_i32(perm0, 1) != 0 ||
         ggml_get_op_params_i32(perm0, 2) != 2 || ggml_get_op_params_i32(perm0, 3) != 3) {
@@ -74,30 +92,72 @@ static bool inkling2_match_relbias(const struct ggml_cgraph * cgraph, int i, int
     }
     if (proj->type != GGML_TYPE_F32 || proj->ne[0] != tab->ne[1] || proj->ne[1] != cur->ne[1] ||
         pos->type != GGML_TYPE_I32 || pos->nb[0] != sizeof(int32_t) || pos->ne[2] != 1 || pos->ne[3] != 1 ||
-        dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[3] < 1 ||
-        pos->ne[1] % dst->ne[3] != 0 ||
+        kq_b->type != GGML_TYPE_F32 || !ggml_is_contiguous(kq_b) || kq_b->ne[3] < 1 ||
+        pos->ne[1] % kq_b->ne[3] != 0 ||
         cont0->ne[0] != cur->ne[1] || cont0->ne[1] != proj->ne[0] || cont0->ne[2] != proj->ne[2] ||
         rows->ne[0] != cur->ne[1] || rows->ne[1] != pos->ne[0] || rows->ne[2] != pos->ne[1] ||
-        res->ne[0] != cur->ne[1] || res->ne[1] != pos->ne[0] || res->ne[2] != pos->ne[1]/dst->ne[3] ||
-        res->ne[3] != dst->ne[3] ||
-        perm1->ne[0] != res->ne[2] || perm1->ne[1] != res->ne[0] || perm1->ne[2] != res->ne[1] ||
+        res->ne[0] != cur->ne[1] || res->ne[1] != pos->ne[0] || res->ne[2] != pos->ne[1]/kq_b->ne[3] ||
+        res->ne[3] != kq_b->ne[3] ||
+        perm1->ne[0] != res->ne[1] || perm1->ne[1] != res->ne[2] || perm1->ne[2] != res->ne[0] ||
         perm1->ne[3] != res->ne[3] ||
-        dst->ne[0] != perm1->ne[0] || dst->ne[1] != perm1->ne[1] || dst->ne[2] != perm1->ne[2] ||
-        dst->ne[3] != perm1->ne[3]) {
+        kq_b->ne[0] != perm1->ne[0] || kq_b->ne[1] != perm1->ne[1] || kq_b->ne[2] != perm1->ne[2] ||
+        kq_b->ne[3] != perm1->ne[3]) {
         return false;
     }
 
-    n_nodes = 6 + off;
+    int out_idx = kq_b_idx;
+
+    // the mask cast references itself as src[1] (ggml_cast), so check it here and keep it out of the subgraph
+    const int mask_idx = kq_b_idx + 1;
+    if (getenv("GGML_CPU_INKLING2_NO_MASK_FUSE") == nullptr && mask_idx + 1 < cgraph->n_nodes) {
+        const struct ggml_tensor * mask_f32 = cgraph->nodes[mask_idx];
+        const struct ggml_tensor * add      = cgraph->nodes[mask_idx + 1];
+        const struct ggml_tensor * m        = mask_f32->op == GGML_OP_CPY ? mask_f32->src[0] : nullptr;
+        const bool has_cast = mask_idx + 2 < cgraph->n_nodes &&
+            cgraph->nodes[mask_idx + 2]->op == GGML_OP_CPY &&
+            cgraph->nodes[mask_idx + 2]->src[0] == add;
+        const struct ggml_tensor * out = has_cast ? cgraph->nodes[mask_idx + 2] : add;
+
+        if (mask_f32->op == GGML_OP_CPY && mask_f32->src[1] == mask_f32 &&
+            !(mask_f32->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+            ggml_node_get_use_count(cgraph, mask_idx) == 2 &&
+            add->op == GGML_OP_ADD && add->src[0] == kq_b && add->src[1] == mask_f32 &&
+            !(kq_b->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+            ggml_node_get_use_count(cgraph, kq_b_idx) == 1 &&
+            (!has_cast || (!(add->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                           ggml_node_get_use_count(cgraph, mask_idx + 1) == 1)) &&
+            m && (m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_F32) &&
+            m->nb[0] == ggml_type_size(m->type) && ggml_is_contiguous(m) &&
+            m->ne[0] == kq_b->ne[0] && m->ne[1] == kq_b->ne[1] &&
+            m->ne[2] == 1 && m->ne[3] == kq_b->ne[3] &&
+            mask_f32->type == GGML_TYPE_F32 && ggml_is_contiguous(mask_f32) &&
+            ggml_are_same_shape(mask_f32, m) &&
+            add->type == GGML_TYPE_F32 && ggml_are_same_shape(add, kq_b) &&
+            (out->type == GGML_TYPE_F16 || out->type == GGML_TYPE_F32) &&
+            ggml_is_contiguous(out) && ggml_are_same_shape(out, kq_b) &&
+            !inkling2_overlap(out, tab) && !inkling2_overlap(out, cur) &&
+            !inkling2_overlap(out, pos) && (!s || !inkling2_overlap(out, s)) &&
+            !inkling2_overlap(out, m)) {
+            mask    = m;
+            out_idx = has_cast ? mask_idx + 2 : mask_idx + 1;
+        }
+    }
+
+    n_nodes = out_idx - i;
 
     return true;
 }
 
-static void inkling2_relbias_gather(const struct ggml_compute_params * params,
-                                    const struct ggml_tensor * tab,
-                                    const struct ggml_tensor * cur,
-                                    const struct ggml_tensor * pos,
-                                    const struct ggml_tensor * sink,
-                                    struct ggml_tensor * dst) {
+template <typename mask_t, typename dst_t, bool has_mask>
+static void inkling2_relbias_gather_impl(const struct ggml_compute_params * params,
+                                         const struct ggml_tensor * tab,
+                                         const struct ggml_tensor * cur,
+                                         const struct ggml_tensor * pos,
+                                         const struct ggml_tensor * sink,
+                                         const struct ggml_tensor * mask,
+                                         struct ggml_tensor * dst) {
+    (void) mask;
+
     const int64_t n_kv     = pos->ne[0];
     const int64_t n_tok_s  = dst->ne[1];
     const int64_t n_head   = dst->ne[2];
@@ -117,9 +177,14 @@ static void inkling2_relbias_gather(const struct ggml_compute_params * params,
 
         const int32_t * pos_row = (const int32_t *) ((const char *) pos->data + tok * pos->nb[1]);
         const float   * cur_col = (const float *)   ((const char *) cur->data + h * cur->nb[1] + tok * cur->nb[2]);
-        float         * out     = (float *)         ((char *) dst->data + s * dst->nb[3] + t * dst->nb[1] + h * dst->nb[2]);
+        dst_t         * out     = (dst_t *)         ((char *) dst->data + s * dst->nb[3] + t * dst->nb[1] + h * dst->nb[2]);
         // the sink of each head and token is subtracted from every bias of its row
         const float     sink_v  = sink ? *(const float *) ((const char *) sink->data + h * sink->nb[1] + tok * sink->nb[2]) : 0.0f;
+
+        const mask_t * mask_row = nullptr;
+        if constexpr (has_mask) {
+            mask_row = (const mask_t *) ((const char *) mask->data + s * mask->nb[3] + t * mask->nb[1]);
+        }
 
         for (int64_t kv = 0; kv < n_kv; ++kv) {
             const float * trow = (const float *) ((const char *) tab->data + pos_row[kv] * tab->nb[1]);
@@ -127,8 +192,48 @@ static void inkling2_relbias_gather(const struct ggml_compute_params * params,
             for (int64_t r = 0; r < n_rel; ++r) {
                 sum += trow[r] * cur_col[r];
             }
-            out[kv] = sum - sink_v;
+            float val = sum - sink_v;
+            if constexpr (has_mask) {
+                if constexpr (std::is_same_v<mask_t, ggml_fp16_t>) {
+                    val += GGML_CPU_FP16_TO_FP32(mask_row[kv]);
+                } else {
+                    val += mask_row[kv];
+                }
+            }
+            if constexpr (std::is_same_v<dst_t, ggml_fp16_t>) {
+                out[kv] = GGML_CPU_FP32_TO_FP16(val);
+            } else {
+                out[kv] = val;
+            }
         }
+    }
+}
+
+static void inkling2_relbias_gather(const struct ggml_compute_params * params,
+                                    const struct ggml_tensor * tab,
+                                    const struct ggml_tensor * cur,
+                                    const struct ggml_tensor * pos,
+                                    const struct ggml_tensor * sink,
+                                    const struct ggml_tensor * mask,
+                                    struct ggml_tensor * dst) {
+    if (mask) {
+        if (mask->type == GGML_TYPE_F16) {
+            if (dst->type == GGML_TYPE_F16) {
+                inkling2_relbias_gather_impl<ggml_fp16_t, ggml_fp16_t, true>(params, tab, cur, pos, sink, mask, dst);
+            } else {
+                inkling2_relbias_gather_impl<ggml_fp16_t, float, true>(params, tab, cur, pos, sink, mask, dst);
+            }
+        } else {
+            if (dst->type == GGML_TYPE_F16) {
+                inkling2_relbias_gather_impl<float, ggml_fp16_t, true>(params, tab, cur, pos, sink, mask, dst);
+            } else {
+                inkling2_relbias_gather_impl<float, float, true>(params, tab, cur, pos, sink, mask, dst);
+            }
+        }
+    } else if (dst->type == GGML_TYPE_F16) {
+        inkling2_relbias_gather_impl<float, ggml_fp16_t, false>(params, tab, cur, pos, sink, mask, dst);
+    } else {
+        inkling2_relbias_gather_impl<float, float, false>(params, tab, cur, pos, sink, mask, dst);
     }
 }
 
@@ -675,13 +780,16 @@ extern "C" int ggml_cpu_try_fuse_inkling2(const struct ggml_cgraph * cgraph, int
 
     if (node->op == GGML_OP_MUL_MAT) {
         int n_nodes = 0;
-        if (inkling2_match_relbias(cgraph, node_n, n_nodes)) {
+        const struct ggml_tensor * mask = nullptr;
+        if (inkling2_match_relbias(cgraph, node_n, n_nodes, mask)) {
             const struct ggml_tensor * proj = cgraph->nodes[node_n + 0];
-            const bool        has_sub = n_nodes == 7;
+            const bool        has_sub = node_n + 1 < cgraph->n_nodes &&
+                                        cgraph->nodes[node_n + 1]->op == GGML_OP_SUB &&
+                                        cgraph->nodes[node_n + 1]->src[0] == cgraph->nodes[node_n];
             const struct ggml_tensor * s   = has_sub ? cgraph->nodes[node_n + 1]->src[1] : nullptr;
             const struct ggml_tensor * pos = cgraph->nodes[node_n + 3 + (has_sub ? 1 : 0)]->src[1];
             struct ggml_tensor * dst = cgraph->nodes[node_n + n_nodes];
-            inkling2_relbias_gather(params, proj->src[0], proj->src[1], pos, s, dst);
+            inkling2_relbias_gather(params, proj->src[0], proj->src[1], pos, s, mask, dst);
             return n_nodes;
         }
     }
