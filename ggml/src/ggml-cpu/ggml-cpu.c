@@ -3217,6 +3217,13 @@ static int ggml_cpu_try_fuse_ops(
         return 0;
     }
 
+    {
+        const int n_fused = ggml_cpu_try_fuse_inkling2(cgraph, node_n, params);
+        if (n_fused > 0) {
+            return n_fused;
+        }
+    }
+
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
     if (node->op == GGML_OP_RMS_NORM) {

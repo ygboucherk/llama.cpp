@@ -529,6 +529,9 @@ static __m256 __lasx_xvreplfr2vr_s(const float val) {
 }
 #endif
 
+// model-specific glue-chain fusions, implemented in inkling2.cpp
+int ggml_cpu_try_fuse_inkling2(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_compute_params * params);
+
 // TODO: move to ggml-threading
 void ggml_barrier(struct ggml_threadpool * tp);
 

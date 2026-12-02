@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -10735,16 +10737,63 @@ static void ggml_compute_forward_situ_f32(
     }
 }
 
+static void ggml_compute_forward_situ_q8_0(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    GGML_ASSERT(src1 != NULL);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(ggml_is_contiguous_1(src0));
+    GGML_ASSERT(ggml_is_contiguous_1(src1));
+    GGML_ASSERT(ggml_is_contiguous_1(dst));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int nc = (int) src0->ne[0];
+    const int nr = (int) ggml_nrows(src0);
+
+    GGML_ASSERT(dst->ne[0] == nc);
+    GGML_ASSERT(ggml_nrows(dst) == nr);
+
+    const float beta = ggml_get_op_params_f32(dst, 2);
+    const float lb   = ggml_get_op_params_f32(dst, 3);
+
+    ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+
+    const int dr = (nr + nth - 1)/nth;
+    const int ir0 = dr*ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    std::vector<float> tmp(nc);
+
+    for (int i1 = ir0; i1 < ir1; i1++) {
+        const float * gate = (const float *) ((const char *) src0->data + i1*src0->nb[1]);
+        const float * up   = (const float *) ((const char *) src1->data + i1*src1->nb[1]);
+        char * y = (char *) dst->data + i1*dst->nb[1];
+        ggml_vec_situ_f32(nc, tmp.data(), gate, up, beta, lb);
+        from_float(tmp.data(), y, nc);
+    }
+}
+
 static void ggml_compute_forward_situ(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
     const ggml_tensor * src0 = dst->src[0];
 
-    switch (src0->type) {
+    switch (dst->type) {
         case GGML_TYPE_F32:
             {
+                GGML_ASSERT(src0->type == GGML_TYPE_F32);
                 ggml_compute_forward_situ_f32(params, dst);
+            } break;
+        case GGML_TYPE_Q8_0:
+            {
+                ggml_compute_forward_situ_q8_0(params, dst);
             } break;
         default:
             {

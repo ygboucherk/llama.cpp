@@ -453,12 +453,36 @@ static void tiled_unpack_src0(const block_iq3_s * rows, int64_t row_stride, int 
     }
 }
 
+// iq1s_grid pre-expanded to the kernel code layout: 128 + 8 * grid value, one byte per value.
+// The unpack then only needs a table load and the +-1 delta instead of a shift and pack per pair.
+struct tiled_iq1s_exp_t {
+    uint64_t v[NGRID_IQ1S];
+
+    tiled_iq1s_exp_t() {
+        for (int i = 0; i < NGRID_IQ1S; i++) {
+            uint64_t e = 0;
+            for (int b = 0; b < 8; b++) {
+                const int code = 128 + 8 * (int) (int8_t) (iq1s_grid[i] >> (8 * b));
+                e |= (uint64_t) (uint8_t) code << (8 * b);
+            }
+            v[i] = e;
+        }
+    }
+};
+
+static const uint64_t * tiled_iq1s_exp(void) {
+    static const tiled_iq1s_exp_t table;
+    return table.v;
+}
+
 // iq1_s: ternary grid (values +-1/0) scaled by 8 to leave room for the +-1 delta offset,
 // the /8 folds into d; 3-bit scale per 32, no min
 // codes stored as (8 * grid + delta + 128), matching BIAS = 128
 static void tiled_unpack_src0(const block_iq1_s * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k) {
     GGML_ASSERT(n_rows <= TILED_TILE_ROWS);
     constexpr int NB = 8; // 32-wide subblocks
+
+    const uint64_t * gridexp = tiled_iq1s_exp();
 
     const int qk_stride = num_k * TILED_TILE_K;
     const int nb_stride = NB * num_k;
@@ -475,10 +499,22 @@ static void tiled_unpack_src0(const block_iq1_s * rows, int64_t row_stride, int 
                 const uint16_t hw = x.qh[ib];
                 tile->scales[s_off + ib] = (int32_t) (2 * ((hw >> 12) & 7) + 1);
                 const int8_t delta = (hw & 0x8000) ? -1 : 1;
+#if defined(__AVX2__)
+                // 4 grid entries fill one 256-bit register: 32 contiguous codes
+                const __m256i e = _mm256_set_epi64x(gridexp[qs[3] | (((hw >> 9) & 7) << 8)],
+                                                    gridexp[qs[2] | (((hw >> 6) & 7) << 8)],
+                                                    gridexp[qs[1] | (((hw >> 3) & 7) << 8)],
+                                                    gridexp[qs[0] | (((hw >> 0) & 7) << 8)]);
+                _mm256_storeu_si256((__m256i *) &tile->q[q_off + 32 * ib],
+                                    _mm256_add_epi8(e, _mm256_set1_epi8(delta)));
+#else
                 for (int l = 0; l < 4; l++) {
-                    const uint64_t entry = iq1s_grid[qs[l] | (((hw >> (3 * l)) & 7) << 8)];
-                    tiled_unpk_tern8((const uint8_t *) &entry, delta, &tile->q[q_off + 32 * ib + 8 * l]);
+                    const uint64_t e = gridexp[qs[l] | (((hw >> (3 * l)) & 7) << 8)];
+                    for (int b = 0; b < 8; b++) {
+                        (&tile->q[q_off + 32 * ib + 8 * l])[b] = (uint8_t) ((int) ((e >> (8 * b)) & 0xFF) + delta);
+                    }
                 }
+#endif
                 qs += 4;
             }
         }
@@ -574,6 +610,34 @@ static void tiled_unpack_src0(const block_q2_0 * rows, int64_t row_stride, int n
                     memset(dst, 0, QK2_0);
                     tile->fscales[s_off + s] = 0.0f;
                 }
+            }
+        }
+    }
+}
+
+// q8_0: 32-wide blocks, one fp16 scale per block. Codes are stored biased by 128 so the
+// FPSCALE kernel can use the unsigned*signed bias trick; the per-block scale goes to
+// fscales and the row d stays 1.0.
+static void tiled_unpack_src0(const block_q8_0 * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k) {
+    constexpr int NB = TILED_TILE_K / QK8_0; // 8 blocks per 256-slab
+    const int qk_stride = num_k * TILED_TILE_K;
+    const int nb_stride = NB * num_k;
+    for (int slab = 0; slab < num_k; slab++) {
+        for (int r = 0; r < n_rows; r++) {
+            const int d_off = slab * TILED_MICRO + r;
+            const int q_off = r * qk_stride + slab * TILED_TILE_K;
+            const int s_off = r * nb_stride + slab * NB;
+            tile->d[d_off] = 1.0f;
+            for (int s = 0; s < NB; s++) {
+                const block_q8_0 & x = rows[r * row_stride + slab * NB + s];
+                uint8_t * dst = &tile->q[q_off + s * QK8_0];
+#if defined(__AVX2__)
+                const __m256i v = _mm256_loadu_si256((const __m256i *) x.qs);
+                _mm256_storeu_si256((__m256i *) dst, _mm256_add_epi8(v, _mm256_set1_epi8((int8_t) 128)));
+#else
+                for (int k = 0; k < QK8_0; k++) { dst[k] = (uint8_t) (x.qs[k] + 128); }
+#endif
+                tile->fscales[s_off + s] = ggml_fp16_to_fp32(x.d);
             }
         }
     }
@@ -711,6 +775,7 @@ static bool ggml_tiled_supported(const struct ggml_tensor * src0,
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
             break;
+        case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q2_0:
 #if defined(__AVX2__)
             break; // fp-scale path only exists on AVX2+; elsewhere fall back to vec_dot
@@ -720,7 +785,11 @@ static bool ggml_tiled_supported(const struct ggml_tensor * src0,
         default:
             return false;
     }
-    if (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_Q8_K) {
+    if (src0->ne[0] % TILED_TILE_K != 0) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_Q8_K &&
+        !(src1->type == GGML_TYPE_Q8_0 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_Q8_0)) {
         return false;
     }
 
@@ -806,18 +875,32 @@ static void tiled_store_window(const float * buf, int n_src0, int n_src1, int bu
 // thread-local scratch (contiguous rows, plus the [k/4][row][4] interleave on VNNI) so the
 // unpack and microtile are reused unchanged from mul_mat.
 
-// src0 rows per g group; finer than the TILED_TILE_K kernel tile so all threads stay busy at small ne01
 // src0 rows per window; escape hatch GGML_TILED_MMID_GROUP overrides (finer = more queue tasks)
-static int tiled_mmid_group(void) {
-    static int group = 0;
+static int tiled_mmid_group_override(void) {
+    static int group = -1;
     static std::once_flag flag;
     std::call_once(flag, []() {
         const char * env = getenv("GGML_TILED_MMID_GROUP");
-        group = env ? atoi(env) : 32;
-        if (group < 16) { group = 16; }
+        group = env ? atoi(env) : -1;
+        if (group >= 0 && group < 16) { group = 16; }
         if (group > TILED_TILE_ROWS) { group = TILED_TILE_ROWS; }
     });
     return group;
+}
+
+// The window is unpacked per task and the activation tile is rebuilt once per window, so wider
+// windows cut that rebuild; they also make each task longer. Aim for a few windows per thread.
+static int tiled_mmid_group(int64_t ne01, int nth) {
+    const int group = tiled_mmid_group_override();
+    if (group > 0) {
+        return group;
+    }
+
+    int64_t g = (ne01 + 3*nth - 1) / (3*nth);
+    g = (g + TILED_MICRO - 1) & ~(int64_t)(TILED_MICRO - 1);
+    g = std::min<int64_t>(std::max<int64_t>(g, 32), 128);
+
+    return (int) g;
 }
 
 // like tiled_store_window, but the dst columns are not contiguous: col_ptrs[j] points at the
@@ -861,19 +944,21 @@ static void tiled_store_window_scatter(const float * buf, int n_src0, int n_src1
 template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS, bool FPSCALE = false>
 static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_tensor * src0,
                                    const char * src0_cur, int64_t r, int64_t k, int64_t nrows,
+                                   int64_t group,
                                    const int32_t * expert_rows,
                                    const block_q8_K * const * rows,
                                    tiled_ws * ws) {
     const int64_t ne00 = src0->ne[0];
     const int64_t ne01 = src0->ne[1];
 
-    const int64_t r_end = MIN(r + tiled_mmid_group(), ne01);
+    const int64_t r_end = MIN(r + group, ne01);
     const int n_src0 = (int) (r_end - r);
 
     const size_t src0_bs = ggml_type_size(src0->type);
+    const size_t src0_slab_bs = (TILED_TILE_K / ggml_blck_size(src0->type)) * src0_bs;
     const int64_t src0_stride = src0->nb[1] / src0_bs;
 
-    // the window is at most tiled_mmid_group() x TILED_TILE_K, so zero only that region of acc
+    // the window is at most group x nrows, so zero only that region of acc
     for (int64_t i = 0; i < n_src0; i++) {
         memset(&ws->acc[i * TILED_TILE_ROWS], 0, nrows * sizeof(float));
     }
@@ -898,7 +983,7 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
             const int k_rem = (int) MIN(TILED_TILE_K, ne00 - (k0 + (int64_t) (num_k - 1) * TILED_TILE_K));
             // activation: one 16-row band (nrows <= 16). Unpack the whole k_extent chunk (all
             // slabs) so each activation row is a long stream, then repack each slab in place
-            if constexpr (std::is_same_v<B, block_q2_0>) {
+            if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0>) {
                 tiled_unpack_src1_q8_0((const block_q8_0 * const *) rows, nrows, &ws->src1, kstart, num_k);
             } else {
                 tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kstart, num_k);
@@ -909,13 +994,13 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
             // read), then one standard MAC per slab accumulating into the same acc rows
             for (int64_t ir0 = r; ir0 < r_end; ir0 += TILED_MICRO) {
                 const int n0 = (int) MIN(TILED_MICRO, r_end - ir0);
-                const B * wbase = (const B *) (src0_cur + ir0 * src0->nb[1] + kstart * src0_bs);
+                const B * wbase = (const B *) (src0_cur + ir0 * src0->nb[1] + kstart * src0_slab_bs);
                 if constexpr (std::is_same_v<B, block_q2_0>) {
                     tiled_unpack_src0(wbase, src0_stride, n0, &ws->src0, num_k, k_rem);
                 } else {
                     tiled_unpack_src0(wbase, src0_stride, n0, &ws->src0, num_k);
                 }
-                tiled_repack_src0<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS);
+                tiled_repack_src0<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS && !tiled_vnni_active());
                 float * buf = ws->acc + (ir0 - r) * TILED_TILE_ROWS;
                 for (int slab = 0; slab < num_k; slab++) {
                     tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, TILED_TILE_ROWS);
@@ -928,12 +1013,12 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
             const int kblk = (int) (ib / TILED_TILE_K);
             const int k_rem = (int) MIN(TILED_TILE_K, ne00 - ib);
             if constexpr (std::is_same_v<B, block_q2_0>) {
-                tiled_unpack_src0((const block_q2_0 *) (src0_cur + r * src0->nb[1] + kblk * src0_bs), src0_stride, n_src0, &ws->src0, 1, k_rem);
+                tiled_unpack_src0((const block_q2_0 *) (src0_cur + r * src0->nb[1] + kblk * src0_slab_bs), src0_stride, n_src0, &ws->src0, 1, k_rem);
             } else {
-                tiled_unpack_src0((const B *) (src0_cur + r * src0->nb[1] + kblk * src0_bs), src0_stride, n_src0, &ws->src0, 1);
+                tiled_unpack_src0((const B *) (src0_cur + r * src0->nb[1] + kblk * src0_slab_bs), src0_stride, n_src0, &ws->src0, 1);
             }
-            tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
-            if constexpr (std::is_same_v<B, block_q2_0>) {
+            tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS && !tiled_vnni_active());
+            if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0>) {
                 tiled_unpack_src1_q8_0((const block_q8_0 * const *) rows, nrows, &ws->src1, kblk, 1);
             } else {
                 tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kblk, 1);
@@ -986,8 +1071,9 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
     // this thread's workspace
     tiled_ws * ws = (tiled_ws *) (scratch + (size_t) ith * ggml_tiled_ws_size());
 
-    // groups of tiled_mmid_group() rows; rounded up, the window tail is clamped in the gemm
-    const int64_t ngroups = (ne01 + tiled_mmid_group() - 1) / tiled_mmid_group();
+    // windows of group rows; rounded up, the window tail is clamped in the gemm
+    const int64_t group   = tiled_mmid_group(ne01, nth);
+    const int64_t ngroups = (ne01 + group - 1) / group;
     const int64_t nkwin   = (cne1 + TILED_TILE_K - 1) / TILED_TILE_K;
     const int64_t ntasks  = nkwin * ngroups;
 
@@ -1014,7 +1100,7 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
             rows_kidx = kidx;
         }
 
-        tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(dst, src0, src0_cur, g * tiled_mmid_group(), k, nrows, expert_rows, rows, ws);
+        tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(dst, src0, src0_cur, g * group, k, nrows, group, expert_rows, rows, ws);
 
         if (ntasks <= nth) {
             break;
@@ -1051,6 +1137,7 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
     const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
     const size_t row_size = ggml_row_size(vec_dot_type, ne10);
     const size_t src0_bs  = ggml_type_size(src0->type);
+    const size_t src0_slab_bs = (TILED_TILE_K / ggml_blck_size(src0->type)) * src0_bs;
     const size_t src1_bs  = ggml_type_size(vec_dot_type);
 
     GGML_ASSERT(ne00 % 256 == 0);
@@ -1113,16 +1200,20 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
                     const int kstart = (int) (k0 / TILED_TILE_K);
                     // activation: one 16-row band (n_src1 <= 16). Unpack the whole k_extent chunk
                     // (all slabs) so each activation row is a long stream, then repack each slab in place
-                    tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kstart, num_k);
+                    if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0>) {
+                        tiled_unpack_src1_q8_0((const block_q8_0 * const *) rows, n_src1, &ws->src1, kstart, num_k);
+                    } else {
+                        tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kstart, num_k);
+                    }
                     // repack the whole k_extent chunk in place, if kernel wants to: num_k slabs x 4 tiles, 16 rows, row stride num_k*256
                     tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS);
                     // weight groups: unpack the k_extent chunk of each 16-row group (the long per-row
                     // read), then one standard MAC per slab accumulating into the same acc rows
                     for (int64_t ir0 = iir0; ir0 < iir0_end; ir0 += MICRO) {
                         const int n0 = (int) MIN(MICRO, iir0_end - ir0);
-                        const B * wbase = (const B *) (src0_row + ir0 * nb01 + kstart * src0_bs);
+                        const B * wbase = (const B *) (src0_row + ir0 * nb01 + kstart * src0_slab_bs);
                         tiled_unpack_src0(wbase, src0_stride, n0, &ws->src0, num_k);
-                        tiled_repack_src0<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS);
+                        tiled_repack_src0<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS && !tiled_vnni_active());
                         float * buf = ws->acc + (ir0 - iir0) * TILED_TILE_ROWS;
                         for (int slab = 0; slab < num_k; slab++) {
                             tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, TILED_TILE_ROWS);
@@ -1133,9 +1224,13 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
                 // standard per-slab path: K is stepped in 256-element chunks
                 for (int64_t ib = 0; ib < ne00; ib += TILE) {
                     const int kblk = (int) (ib / TILE);
-                    tiled_unpack_src0((const B *) (src0_row + iir0 * nb01 + kblk * src0_bs), src0_stride, n_src0, &ws->src0, 1);
-                    tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
-                    tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kblk, 1);
+                    tiled_unpack_src0((const B *) (src0_row + iir0 * nb01 + kblk * src0_slab_bs), src0_stride, n_src0, &ws->src0, 1);
+                    tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS && !tiled_vnni_active());
+                    if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0>) {
+                        tiled_unpack_src1_q8_0((const block_q8_0 * const *) rows, n_src1, &ws->src1, kblk, 1);
+                    } else {
+                        tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kblk, 1);
+                    }
 
                     // 16x16 microtiles sweeping the window; repack each src1 band before first use
                     for (int64_t ir1 = iir1; ir1 < iir1_end; ir1 += MICRO) {
@@ -1328,6 +1423,8 @@ static bool ggml_tiled_matmul_type_dispatch(const struct ggml_compute_params * p
             return tiled_matmul_dispatch<block_iq1_s, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_IQ1_M:
             return tiled_matmul_dispatch<block_iq1_m, 16, false, 128, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
+        case GGML_TYPE_Q8_0:
+            return tiled_matmul_dispatch<block_q8_0, 32, false, 128, false, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_Q2_0:
             return tiled_matmul_dispatch<block_q2_0, 64, false, 1, false, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         default:

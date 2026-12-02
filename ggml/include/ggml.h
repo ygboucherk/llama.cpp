@@ -1190,6 +1190,14 @@ extern "C" {
             float                 beta,
             float                 lb);
 
+    // SITU with the result quantized to Q8_0, for a following Q8_0-expecting matmul
+    GGML_API struct ggml_tensor * ggml_situ_split_q8_0(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 beta,
+            float                 lb);
+
     GGML_API struct ggml_tensor * ggml_geglu_erf_split(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,

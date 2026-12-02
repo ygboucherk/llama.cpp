@@ -151,10 +151,9 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
         for (int t = 0; t < NUM_ROWS; t++) { s2_acc[t] = _mm512_setzero_si512(); }
     }
 
-    // NH: scale groups per subblock. FPSCALE (q2_0) takes q8_0 activations, one d per 32
-    // elements, so a 64-wide weight subblock is split in two and each half folds its own
-    // activation scale into the weight scale.
-    constexpr int NH  = FPSCALE ? 2 : 1;
+    // NH: scale groups per subblock. FPSCALE takes q8_0 activations with one d per 32
+    // elements, so a 64-wide q2_0 subblock is split in two; a 32-wide q8_0 subblock is not.
+    constexpr int NH  = FPSCALE ? SUBBLK / 32 : 1;
     constexpr int NGH = NG / NH;
     static_assert(!(FPSCALE && HAS_MIN), "q2_0 has no mins");
 
@@ -410,8 +409,8 @@ static void tiled_run_micro_vnni256_8x8(const tiled_tile_src0 & src0, const tile
         for (int t = 0; t < NUM_ROWS; t++) { s2_acc[t] = _mm256_setzero_si256(); }
     }
 
-    // NH: scale groups per subblock (FPSCALE: q8_0 activations carry one d per 32 elements)
-    constexpr int NH  = FPSCALE ? 2 : 1;
+    // NH: scale groups per subblock (FPSCALE: one activation d per 32 elements)
+    constexpr int NH  = FPSCALE ? SUBBLK / 32 : 1;
     constexpr int NGH = NG / NH;
     static_assert(!(FPSCALE && HAS_MIN), "q2_0 has no mins");
 
@@ -914,6 +913,16 @@ static bool tiled_vnni256_enabled(void) {
 }
 #endif
 
+bool tiled_vnni_active(void) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
+    return true;
+#elif defined(__AVXVNNI__) && defined(__AVX2__) && !defined(__AVX512VNNI__)
+    return tiled_vnni256_enabled();
+#else
+    return false;
+#endif
+}
+
 template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS, bool FPSCALE>
 void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                          int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
@@ -982,6 +991,9 @@ template void tiled_run_microtile<16, false, 4, true>(const tiled_tile_src0 & sr
 // q2_K: BIAS = 0
 template void tiled_run_microtile<16, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
+// q8_0: per-32-block fp16 scale (fp-scale path), codes biased by 128 with BIAS=128
+template void tiled_run_microtile<32, false, 128, false, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+                                                       int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // q2_0: per-64-block fp16 scale (fp-scale path), exact int codes with BIAS=1
 template void tiled_run_microtile<64, false, 1, false, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                       int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
@@ -1065,9 +1077,45 @@ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
     }
 }
 #elif defined(__AVXVNNI__) && defined(__AVX2__)
+// 8x8 int32 transpose in place: r[0..7] in, columns out
+static inline void tiled_transpose8x8_epi32(__m256i r[8]) {
+    __m256i t[8];
+    t[0] = _mm256_unpacklo_epi32(r[0], r[1]);
+    t[1] = _mm256_unpackhi_epi32(r[0], r[1]);
+    t[2] = _mm256_unpacklo_epi32(r[2], r[3]);
+    t[3] = _mm256_unpackhi_epi32(r[2], r[3]);
+    t[4] = _mm256_unpacklo_epi32(r[4], r[5]);
+    t[5] = _mm256_unpackhi_epi32(r[4], r[5]);
+    t[6] = _mm256_unpacklo_epi32(r[6], r[7]);
+    t[7] = _mm256_unpackhi_epi32(r[6], r[7]);
+
+    r[0] = _mm256_unpacklo_epi64(t[0], t[2]);
+    r[1] = _mm256_unpackhi_epi64(t[0], t[2]);
+    r[2] = _mm256_unpacklo_epi64(t[1], t[3]);
+    r[3] = _mm256_unpackhi_epi64(t[1], t[3]);
+    r[4] = _mm256_unpacklo_epi64(t[4], t[6]);
+    r[5] = _mm256_unpackhi_epi64(t[4], t[6]);
+    r[6] = _mm256_unpacklo_epi64(t[5], t[7]);
+    r[7] = _mm256_unpackhi_epi64(t[5], t[7]);
+
+    t[0] = _mm256_permute2x128_si256(r[0], r[4], 0x20);
+    t[1] = _mm256_permute2x128_si256(r[1], r[5], 0x20);
+    t[2] = _mm256_permute2x128_si256(r[2], r[6], 0x20);
+    t[3] = _mm256_permute2x128_si256(r[3], r[7], 0x20);
+    t[4] = _mm256_permute2x128_si256(r[0], r[4], 0x31);
+    t[5] = _mm256_permute2x128_si256(r[1], r[5], 0x31);
+    t[6] = _mm256_permute2x128_si256(r[2], r[6], 0x31);
+    t[7] = _mm256_permute2x128_si256(r[3], r[7], 0x31);
+
+    for (int i = 0; i < 8; i++) {
+        r[i] = t[i];
+    }
+}
+
 // AVX-VNNI (256-bit): same [kg%16][kg/16][row][4] interleave as the AVX512 path, so the 256-bit
-// microkernel reads the low/high 32 bytes of each 64-byte group. Scalar transpose: it runs once
-// per 16-row band, a small part of the band cost.
+// microkernel reads the low/high 32 bytes of each 64-byte group. Four 8x8 int32 transposes per
+// 16x16 tile, two rows per register. The off-diagonal quadrants swap places, so the tile is read
+// through a copy.
 void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
     GGML_UNUSED(bias);
     const int n_tiles = num_k * (TILED_TILE_K / (TILED_MICRO * 4));
@@ -1075,16 +1123,22 @@ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
     uint8_t * base = (uint8_t *) src1->q + row0 * row_stride;
     for (int t = 0; t < n_tiles; t++) {
         uint8_t * cbase = base + t * (TILED_MICRO * 4);
-        uint32_t tmp[TILED_MICRO][TILED_MICRO];
+        alignas(32) uint8_t src[TILED_MICRO][TILED_MICRO * 4];
         for (int r = 0; r < TILED_MICRO; r++) {
-            memcpy(tmp[r], cbase + r * row_stride, TILED_MICRO * 4);
+            memcpy(src[r], cbase + r * row_stride, TILED_MICRO * 4);
         }
-        for (int kg = 0; kg < TILED_MICRO; kg++) {
-            uint32_t out[TILED_MICRO];
-            for (int c = 0; c < TILED_MICRO; c++) {
-                out[c] = tmp[c][kg];
+        // the tile is 16 rows x 64B; quadrants are (row half, kg half)
+        for (int rh = 0; rh < 2; rh++) {
+            for (int kh = 0; kh < 2; kh++) {
+                __m256i r[8];
+                for (int i = 0; i < 8; i++) {
+                    r[i] = _mm256_load_si256((const __m256i *) (src[8 * rh + i] + kh * 32));
+                }
+                tiled_transpose8x8_epi32(r);
+                for (int i = 0; i < 8; i++) {
+                    _mm256_storeu_si256((__m256i *) (cbase + (8 * kh + i) * row_stride + rh * 32), r[i]);
+                }
             }
-            memcpy(cbase + kg * row_stride, out, TILED_MICRO * 4);
         }
     }
 }

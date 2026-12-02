@@ -2901,12 +2901,13 @@ struct ggml_tensor * ggml_exp_inplace(
 
 // ggml_glu
 
-static struct ggml_tensor * ggml_glu_impl(
+static struct ggml_tensor * ggml_glu_impl_type(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         struct ggml_tensor  * b,
         enum ggml_glu_op      op,
-        bool                  swapped) {
+        bool                  swapped,
+        enum ggml_type        type) {
     GGML_ASSERT(ggml_is_contiguous_1(a));
 
     if (b) {
@@ -2916,7 +2917,7 @@ static struct ggml_tensor * ggml_glu_impl(
     }
 
     int64_t ne[GGML_MAX_DIMS] = { a->ne[0] / 2 }; for (int i = 1; i < GGML_MAX_DIMS; i++) ne[i] = a->ne[i];
-    struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, GGML_MAX_DIMS, b ? a->ne : ne, NULL, NULL, 0);
+    struct ggml_tensor * result = ggml_new_tensor_impl(ctx, type, GGML_MAX_DIMS, b ? a->ne : ne, NULL, NULL, 0);
 
     ggml_set_op_params_i32(result, 0, (int32_t) op);
     ggml_set_op_params_i32(result, 1, (int32_t) swapped);
@@ -2926,6 +2927,15 @@ static struct ggml_tensor * ggml_glu_impl(
     result->src[1] = b;
 
     return result;
+}
+
+static struct ggml_tensor * ggml_glu_impl(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        enum ggml_glu_op      op,
+        bool                  swapped) {
+    return ggml_glu_impl_type(ctx, a, b, op, swapped, a->type);
 }
 
 // ggml_floor
@@ -3125,6 +3135,19 @@ struct ggml_tensor * ggml_situ_split(
         float                 beta,
         float                 lb) {
     struct ggml_tensor * result = ggml_glu_impl(ctx, a, b, GGML_GLU_OP_SITU, false);
+    ggml_set_op_params_f32(result, 2, beta);
+    ggml_set_op_params_f32(result, 3, lb);
+
+    return result;
+}
+
+struct ggml_tensor * ggml_situ_split_q8_0(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        float                 beta,
+        float                 lb) {
+    struct ggml_tensor * result = ggml_glu_impl_type(ctx, a, b, GGML_GLU_OP_SITU, false, GGML_TYPE_Q8_0);
     ggml_set_op_params_f32(result, 2, beta);
     ggml_set_op_params_f32(result, 3, lb);
 

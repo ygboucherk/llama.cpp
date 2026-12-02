@@ -2672,7 +2672,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     const float lb   = hparams.situ_linear_beta;
                     const char * env_fused = getenv("GGML_SITU_FUSED");
                     if (env_fused == nullptr || atoi(env_fused) != 0) {
-                        cur = ggml_situ_split(ctx0, cur, up, beta, lb);
+                        const char * env_q8 = getenv("GGML_SITU_Q8_0");
+                        const bool situ_q8 = env_q8 == nullptr || atoi(env_q8) != 0;
+                        if (situ_q8 && down_exps && down_exps->type == GGML_TYPE_Q2_0 && hdmd == nullptr) {
+                            cur = ggml_situ_split_q8_0(ctx0, cur, up, beta, lb);
+                        } else {
+                            cur = ggml_situ_split(ctx0, cur, up, beta, lb);
+                        }
                     } else {
                         ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
                         act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
