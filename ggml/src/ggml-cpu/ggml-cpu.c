@@ -36,6 +36,7 @@
 #include <stdarg.h>
 #include <signal.h>
 #if defined(__gnu_linux__)
+#include <sched.h>
 #include <syscall.h>
 #endif
 
@@ -510,6 +511,9 @@ struct ggml_threadpool {
     int32_t      prio;        // Scheduling priority
     uint32_t     poll;        // Polling level (0 - no polling)
 
+    // per-thread speed weight, refreshed at each MUL_MAT_ID
+    float        thread_weight[GGML_MAX_N_THREADS];
+
     enum ggml_status ec;
 };
 
@@ -546,6 +550,29 @@ static inline void ggml_thread_cpu_relax(void) {
 #else
 static inline void ggml_thread_cpu_relax(void) {;}
 #endif
+
+static int ggml_get_current_cpu(void) {
+#if defined(__gnu_linux__)
+    return sched_getcpu();
+#else
+    return -1;
+#endif
+}
+
+// CPUID leaf 0x1a EAX[31:24]: 0x20 = E-core, 0x40 = P-core, 0 = unknown
+static int ggml_get_current_core_type(void) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    unsigned eax, ebx, ecx, edx;
+    __asm__("movq\t%%rbx,%%rsi\n\t"
+            "cpuid\n\t"
+            "xchgq\t%%rbx,%%rsi"
+            : "=a"(eax), "=S"(ebx), "=c"(ecx), "=d"(edx)
+            : "0"(0x1a), "2"(0));
+    return (int) ((eax >> 24) & 0xff);
+#else
+    return 0;
+#endif
+}
 
 //
 // NUMA support
@@ -626,6 +653,10 @@ void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
 
 int ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value) {
     return atomic_fetch_add_explicit(&tp->current_chunk, value, memory_order_relaxed);
+}
+
+const float * ggml_threadpool_get_thread_weights(struct ggml_threadpool * tp) {
+    return tp->thread_weight;
 }
 
 #if defined(__gnu_linux__)
@@ -1699,6 +1730,13 @@ static void ggml_compute_forward_mul_mat_id(
 
     const int ith = params->ith;
     const int nth = params->nth;
+
+    // refresh placement, the tiled MMID path sizes its windows from it
+    if (params->threadpool != NULL) {
+        const int cpu       = ggml_get_current_cpu();
+        const int core_type = ggml_get_current_core_type();
+        params->threadpool->thread_weight[ith] = ggml_tiled_thread_weight(cpu, core_type, nth);
+    }
 
     const enum ggml_type type = src0->type;
 
@@ -3503,6 +3541,9 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_threads        = tpp->n_threads;
         threadpool->poll             = tpp->poll;
         threadpool->prio             = tpp->prio;
+        for (int j = 0; j < GGML_MAX_N_THREADS; j++) {
+            threadpool->thread_weight[j] = 1.0f;
+        }
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
 

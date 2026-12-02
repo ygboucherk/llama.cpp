@@ -13,10 +13,99 @@
 #include <cstdlib>
 #include <cstring>
 
+#include <fstream>
 #include <mutex>
+#include <set>
+#include <string>
 #include <type_traits>
 
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+
 #define UNUSED GGML_UNUSED
+
+// Per-thread speed weights for the MUL_MAT_ID row split. The weighted path gives
+// each thread one contiguous row range, so on a hybrid CPU the range sizes must
+// follow the core speed or the slow cores set the pace for every expert.
+#if defined(__linux__)
+struct tiled_cpu_topology {
+    int    n_cpu      = 0;
+    int    n_physical = 0;
+    int8_t smt[GGML_MAX_N_THREADS] = {};
+};
+
+static const tiled_cpu_topology & tiled_topology(void) {
+    static tiled_cpu_topology topo;
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        topo.n_cpu = (int) sysconf(_SC_NPROCESSORS_ONLN);
+        if (topo.n_cpu > GGML_MAX_N_THREADS) {
+            topo.n_cpu = GGML_MAX_N_THREADS;
+        }
+        std::set<std::string> siblings;
+        for (int cpu = 0; cpu < topo.n_cpu; cpu++) {
+            std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list");
+            std::string line;
+            if (!std::getline(f, line)) {
+                continue;
+            }
+            topo.smt[cpu] = (line.find('-') != std::string::npos || line.find(',') != std::string::npos) ? 1 : 0;
+            siblings.insert(line);
+        }
+        topo.n_physical = (int) siblings.size();
+    });
+    return topo;
+}
+#endif
+
+struct tiled_weight_params {
+    float p;
+    float e;
+    float smt;
+};
+
+static const tiled_weight_params & tiled_weights(void) {
+    static tiled_weight_params w;
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        const char * env_p   = getenv("GGML_TILED_P_WEIGHT");
+        const char * env_e   = getenv("GGML_TILED_E_WEIGHT");
+        const char * env_smt = getenv("GGML_TILED_SMT_WEIGHT");
+        w.p   = env_p   ? (float) atof(env_p)   : 1.0f;
+        w.e   = env_e   ? (float) atof(env_e)   : 0.5f;
+        w.smt = env_smt ? (float) atof(env_smt) : 0.65f;
+    });
+    return w;
+}
+
+float ggml_tiled_thread_weight(int cpu, int core_type, int nth) {
+#if defined(__linux__)
+    if (core_type == 0x20) { // E-core
+        return tiled_weights().e;
+    }
+    if (core_type == 0x40) { // P-core
+        const tiled_cpu_topology & topo = tiled_topology();
+        const bool smt = cpu >= 0 && cpu < GGML_MAX_N_THREADS && topo.smt[cpu];
+        if (smt && nth > topo.n_physical) {
+            return tiled_weights().smt;
+        }
+    }
+#else
+    UNUSED(cpu);
+    UNUSED(core_type);
+    UNUSED(nth);
+#endif
+    return tiled_weights().p;
+}
+
+static bool tiled_mmid_weighted_enabled(void) {
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_TILED_MMID_WEIGHTED");
+        return env != NULL && atoi(env) != 0;
+    }();
+    return enabled;
+}
 
 // unpack routines for various quant types src0
 static void tiled_unpack_src0(const block_q4_K * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k) {
@@ -1110,17 +1199,72 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
     // this thread's workspace
     tiled_ws * ws = (tiled_ws *) (scratch + (size_t) ith * ggml_tiled_ws_size());
 
-    // windows of group rows; rounded up, the window tail is clamped in the gemm
-    const int64_t group   = tiled_mmid_group(ne01, nth);
-    const int64_t ngroups = (ne01 + group - 1) / group;
-    const int64_t nkwin   = (cne1 + TILED_TILE_K - 1) / TILED_TILE_K;
-    const int64_t ntasks  = nkwin * ngroups;
+    const int64_t nkwin = (cne1 + TILED_TILE_K - 1) / TILED_TILE_K;
 
     // MUL_MAT_ID scatters the src1 rows per routed row: point each k window's rows
     // at the routed src1 rows, then sweep the row windows. The row pointer list is
     // rebuilt only when the k window changes.
     const block_q8_K * rows[TILED_TILE_ROWS];
     int64_t rows_kidx = -1;
+
+    auto build_rows = [&](int64_t kidx, int64_t nrows) {
+        if (kidx == rows_kidx) {
+            return;
+        }
+        const int64_t k = kidx * TILED_TILE_K;
+        for (int64_t i = 0; i < nrows; i++) {
+            const int64_t i11 = expert_rows[2 * (k + i) + 0] % ne11;
+            const int64_t i12 = expert_rows[2 * (k + i) + 1];
+            rows[i] = (const block_q8_K *) ((const char *) wdata + (i11 + i12 * ne11) * nbw1);
+        }
+        rows_kidx = kidx;
+    };
+
+    // weighted windows: one row range per thread, sized by the core type
+    if (tiled_mmid_weighted_enabled() && nth > 1 && params->threadpool != NULL) {
+        const float * weights = ggml_threadpool_get_thread_weights(params->threadpool);
+        float wsum = 0.0f;
+        for (int i = 0; i < nth; i++) {
+            wsum += weights[i];
+        }
+
+        if (wsum > 0.0f) {
+            float prefix = 0.0f;
+            for (int i = 0; i < ith; i++) {
+                prefix += weights[i];
+            }
+
+            int64_t r0 = (int64_t) ((double) ne01 * prefix / wsum);
+            int64_t r1 = (int64_t) ((double) ne01 * (prefix + weights[ith]) / wsum);
+            r0 = (r0 / TILED_MICRO) * TILED_MICRO;
+            r1 = (r1 / TILED_MICRO) * TILED_MICRO;
+            if (ith == nth - 1) {
+                r1 = ne01;
+            }
+            r0 = MIN(r0, ne01);
+            r1 = MIN(r1, ne01);
+            if (r0 >= r1) {
+                return;
+            }
+
+            for (int64_t kidx = 0; kidx < nkwin; kidx++) {
+                const int64_t k     = kidx * TILED_TILE_K;
+                const int64_t nrows = MIN(TILED_TILE_K, cne1 - k);
+                build_rows(kidx, nrows);
+                for (int64_t r = r0; r < r1; r += TILED_TILE_ROWS) {
+                    const int64_t n = MIN(TILED_TILE_ROWS, r1 - r);
+                    tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(
+                        dst, src0, src0_cur, r, k, nrows, n, expert_rows, rows, ws);
+                }
+            }
+            return;
+        }
+    }
+
+    // equal windows; rounded up, the window tail is clamped in the gemm
+    const int64_t group   = tiled_mmid_group(ne01, nth);
+    const int64_t ngroups = (ne01 + group - 1) / group;
+    const int64_t ntasks  = nkwin * ngroups;
 
     // dynamic (k window, row group) queue: threads pull tasks from the per-expert counter,
     // so uneven group counts and slower cores do not leave the fast ones idle
@@ -1130,14 +1274,7 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
         const int64_t k     = kidx * TILED_TILE_K;
         const int64_t nrows = MIN(TILED_TILE_K, cne1 - k);
 
-        if (kidx != rows_kidx) {
-            for (int64_t i = 0; i < nrows; i++) {
-                const int64_t i11 = expert_rows[2 * (k + i) + 0] % ne11;
-                const int64_t i12 = expert_rows[2 * (k + i) + 1];
-                rows[i] = (const block_q8_K *) ((const char *) wdata + (i11 + i12 * ne11) * nbw1);
-            }
-            rows_kidx = kidx;
-        }
+        build_rows(kidx, nrows);
 
         tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(dst, src0, src0_cur, g * group, k, nrows, group, expert_rows, rows, ws);
 
