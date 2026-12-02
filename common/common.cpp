@@ -162,40 +162,10 @@ static void cpuid(unsigned leaf, unsigned subleaf,
             : "0"(leaf), "2"(subleaf));
 }
 
-static int pin_cpu(int cpu) {
-    cpu_set_t mask;
-    CPU_ZERO(&mask);
-    CPU_SET(cpu, &mask);
-    return pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
-}
-
 static bool is_hybrid_cpu(void) {
     unsigned eax, ebx, ecx, edx;
     cpuid(7, 0, &eax, &ebx, &ecx, &edx);
     return !!(edx & (1u << 15));
-}
-
-static bool is_running_on_efficiency_core(void) {
-    unsigned eax, ebx, ecx, edx;
-    cpuid(0x1a, 0, &eax, &ebx, &ecx, &edx);
-    int intel_atom = 0x20;
-    int core_type = (eax & 0xff000000u) >> 24;
-    return core_type == intel_atom;
-}
-
-static int cpu_count_math_cpus(int n_cpu) {
-    int result = 0;
-    for (int cpu = 0; cpu < n_cpu; ++cpu) {
-        if (pin_cpu(cpu)) {
-            return -1;
-        }
-        if (is_running_on_efficiency_core()) {
-            continue; // efficiency cores harm lockstep threading
-        }
-        ++cpu; // hyperthreading isn't useful for linear algebra
-        ++result;
-    }
-    return result;
 }
 
 #endif // __x86_64__ && __linux__
@@ -210,14 +180,11 @@ int32_t common_cpu_get_num_math() {
         return common_cpu_get_num_physical_cores();
     }
     if (is_hybrid_cpu()) {
-        cpu_set_t affinity;
-        if (!pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity)) {
-            int result = cpu_count_math_cpus(n_cpu);
-            pthread_setaffinity_np(pthread_self(), sizeof(affinity), &affinity);
-            if (result > 0) {
-                return result;
-            }
-        }
+        // Hybrid CPUs: one thread per physical core, P and E. An SMT sibling adds little to the
+        // quantized GEMM kernels (both threads share the same vector units) and slows its sibling
+        // down, so the logical CPU count is not used. Measured on i5-1235U (2 P + 8 E) with
+        // Inkling-2-Mini IQ1_S, pp512: 10 physical threads ~27 t/s, all 12 logical ~22 t/s.
+        return common_cpu_get_num_physical_cores();
     }
 #elif defined(__riscv) && defined(__linux__)
     std::ifstream cpuinfo("/proc/cpuinfo");
@@ -248,13 +215,9 @@ int32_t common_cpu_get_num_math() {
     return common_cpu_get_num_physical_cores();
 }
 
-// Batch work has enough parallelism to profit from the efficiency cores that hurt decode.
+// Batch work has enough parallelism to profit from the efficiency cores that hurt decode, but SMT
+// siblings still do not pay off, so it uses the same physical-core default as decode.
 int32_t common_cpu_get_num_math_batch() {
-#if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
-    if (is_hybrid_cpu()) {
-        return (int32_t) sysconf(_SC_NPROCESSORS_ONLN);
-    }
-#endif
     return common_cpu_get_num_math();
 }
 

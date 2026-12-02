@@ -3566,9 +3566,62 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
 #ifdef GGML_USE_OPENMP
     int32_t cpumask_iter = 0;
 
+    // no explicit mask: place one thread per CPU the process may run on. Otherwise the OpenMP
+    // runtime can pack several threads onto one CPU and migrate them, which makes the per-thread
+    // core weights of the tiled MUL_MAT_ID row split stale.
+    // Up to the SMT CPU count the fast SMT cores are used as they are; above it the threads go one
+    // per physical core first, so the slow cores do not share an SMT unit with a fast one.
+    bool default_mask = false;
+#if defined(__gnu_linux__)
+    if (!ggml_thread_cpumask_is_valid(tpp->cpumask)) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+            int cpus[GGML_MAX_N_THREADS];
+            int n_cpu = 0;
+            int n_smt = 0;
+            for (int i = 0; i < GGML_MAX_N_THREADS && i < CPU_SETSIZE; i++) {
+                if (CPU_ISSET(i, &cpuset) && ggml_tiled_cpu_sibling(i) >= 0) {
+                    n_smt++;
+                }
+            }
+            if (tpp->n_threads <= n_smt) {
+                for (int i = 0; i < GGML_MAX_N_THREADS && i < CPU_SETSIZE; i++) {
+                    if (CPU_ISSET(i, &cpuset) && ggml_tiled_cpu_sibling(i) >= 0) {
+                        cpus[n_cpu++] = i;
+                    }
+                }
+            } else {
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int i = 0; i < GGML_MAX_N_THREADS && i < CPU_SETSIZE; i++) {
+                        if (!CPU_ISSET(i, &cpuset)) {
+                            continue;
+                        }
+                        const int sib = ggml_tiled_cpu_sibling(i);
+                        // pass 0 keeps one CPU per physical core, pass 1 adds the SMT siblings
+                        if ((pass == 0) != (sib < 0 || sib > i)) {
+                            continue;
+                        }
+                        cpus[n_cpu++] = i;
+                    }
+                }
+            }
+            if (n_cpu > 0) {
+                for (int j = 0; j < tpp->n_threads; j++) {
+                    memset(workers[j].cpumask, 0, GGML_MAX_N_THREADS);
+                    workers[j].cpumask[cpus[j % n_cpu]] = true;
+                }
+                default_mask = true;
+            }
+        }
+    }
+#endif
+
     // Compute CPU masks for each thread
-    for (int j = 0; j < tpp->n_threads; j++) {
-        ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
+    if (!default_mask) {
+        for (int j = 0; j < tpp->n_threads; j++) {
+            ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
+        }
     }
 #else // GGML_USE_OPENMP
     ggml_mutex_init(&threadpool->mutex);
