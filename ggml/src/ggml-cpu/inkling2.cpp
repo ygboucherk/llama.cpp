@@ -227,9 +227,7 @@ static void inkling2_relbias_gather_impl(const struct ggml_compute_params * para
             mask_row = (const mask_t *) ((const char *) mask->data + s * mask->nb[3] + t * mask->nb[1]);
         }
 
-        for (int64_t kv = 0; kv < n_kv; ++kv) {
-            const float * trow = (const float *) ((const char *) tab->data + pos_row[kv] * tab->nb[1]);
-            const float   sum  = inkling2_dot(trow, cur_col, n_rel);
+        auto emit = [&](int64_t kv, float sum) {
             float val = sum - sink_v;
             if constexpr (has_mask) {
                 if constexpr (std::is_same_v<mask_t, ggml_fp16_t>) {
@@ -243,6 +241,48 @@ static void inkling2_relbias_gather_impl(const struct ggml_compute_params * para
             } else {
                 out[kv] = val;
             }
+        };
+
+#if defined(__AVX2__) && defined(__FMA__)
+        if (n_rel == 16) {
+            // cur_col is fixed for the row, keep it in registers and reduce four table rows together
+            const __m256 c0 = _mm256_loadu_ps(cur_col);
+            const __m256 c1 = _mm256_loadu_ps(cur_col + 8);
+            int64_t kv = 0;
+            for (; kv + 4 <= n_kv; kv += 4) {
+                const float * t0 = (const float *) ((const char *) tab->data + pos_row[kv + 0] * tab->nb[1]);
+                const float * t1 = (const float *) ((const char *) tab->data + pos_row[kv + 1] * tab->nb[1]);
+                const float * t2 = (const float *) ((const char *) tab->data + pos_row[kv + 2] * tab->nb[1]);
+                const float * t3 = (const float *) ((const char *) tab->data + pos_row[kv + 3] * tab->nb[1]);
+
+                const __m256 r0 = _mm256_fmadd_ps(_mm256_loadu_ps(t0),     c0, _mm256_mul_ps(_mm256_loadu_ps(t0 + 8), c1));
+                const __m256 r1 = _mm256_fmadd_ps(_mm256_loadu_ps(t1),     c0, _mm256_mul_ps(_mm256_loadu_ps(t1 + 8), c1));
+                const __m256 r2 = _mm256_fmadd_ps(_mm256_loadu_ps(t2),     c0, _mm256_mul_ps(_mm256_loadu_ps(t2 + 8), c1));
+                const __m256 r3 = _mm256_fmadd_ps(_mm256_loadu_ps(t3),     c0, _mm256_mul_ps(_mm256_loadu_ps(t3 + 8), c1));
+
+                const __m256 h01 = _mm256_hadd_ps(r0, r1);
+                const __m256 h23 = _mm256_hadd_ps(r2, r3);
+                const __m256 h   = _mm256_hadd_ps(h01, h23);
+                const __m128 sums = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
+
+                float s[4];
+                _mm_storeu_ps(s, sums);
+                emit(kv + 0, s[0]);
+                emit(kv + 1, s[1]);
+                emit(kv + 2, s[2]);
+                emit(kv + 3, s[3]);
+            }
+            for (; kv < n_kv; ++kv) {
+                const float * trow = (const float *) ((const char *) tab->data + pos_row[kv] * tab->nb[1]);
+                const __m256 r = _mm256_fmadd_ps(_mm256_loadu_ps(trow), c0, _mm256_mul_ps(_mm256_loadu_ps(trow + 8), c1));
+                emit(kv, inkling2_hsum8(r));
+            }
+            continue;
+        }
+#endif
+        for (int64_t kv = 0; kv < n_kv; ++kv) {
+            const float * trow = (const float *) ((const char *) tab->data + pos_row[kv] * tab->nb[1]);
+            emit(kv, inkling2_dot(trow, cur_col, n_rel));
         }
     }
 }
