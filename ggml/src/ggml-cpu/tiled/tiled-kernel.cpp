@@ -154,11 +154,11 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
         for (int t = 0; t < NUM_ROWS; t++) { s2_acc[t] = _mm512_setzero_si512(); }
     }
 
-    // NH: scale groups per subblock. FPSCALE takes q8_0 activations with one d per 32
-    // elements, so a 64-wide q2_0 subblock is split in two; a 32-wide q8_0 subblock is not.
-    constexpr int NH  = FPSCALE ? SUBBLK / 32 : 1;
+    // NH: scale groups per subblock. FPSCALE takes activations with one d per 32 elements,
+    // so a 64-wide subblock is split in two; 32-wide and 16-wide subblocks are not.
+    constexpr int NH  = FPSCALE ? (SUBBLK >= 32 ? SUBBLK / 32 : 1) : 1;
     constexpr int NGH = NG / NH;
-    static_assert(!(FPSCALE && HAS_MIN), "q2_0 has no mins");
+    static_assert(!(FPSCALE && HAS_MIN), "fp-scale formats have no mins");
 
     const int32_t * bsums = src1.bsums; // int32 per-16 sums; NS > 1 combines NS lanes per subblock
     for (int s = 0; s < nb_eff; s++) {
@@ -194,8 +194,9 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
 
         // int correction: s1_acc += scales*(raw-BIAS*bsums)
         if constexpr (FPSCALE) {
-            // weight scale (per 64) * activation scale (per 32, one per column lane)
-            const __m512 d32v = _mm512_loadu_ps(&src1.d32[(seff * (TILED_TILE_K / 32) + s * NH + h) * bs_stride + j0]);
+            // weight scale (per subblock) * activation scale (per 32, one per column lane)
+            const int d32_idx = (SUBBLK == 16) ? (s / 2) : (s * NH + h);
+            const __m512 d32v = _mm512_loadu_ps(&src1.d32[(seff * (TILED_TILE_K / 32) + d32_idx) * bs_stride + j0]);
             for (int t = 0; t < NUM_ROWS; t++) {
                 const int ar = i0 + t;
                 __m512i rawi = acc16[t];
@@ -414,9 +415,9 @@ static void tiled_run_micro_vnni256_8x8(const tiled_tile_src0 & src0, const tile
     }
 
     // NH: scale groups per subblock (FPSCALE: one activation d per 32 elements)
-    constexpr int NH  = FPSCALE ? SUBBLK / 32 : 1;
+    constexpr int NH  = FPSCALE ? (SUBBLK >= 32 ? SUBBLK / 32 : 1) : 1;
     constexpr int NGH = NG / NH;
-    static_assert(!(FPSCALE && HAS_MIN), "q2_0 has no mins");
+    static_assert(!(FPSCALE && HAS_MIN), "fp-scale formats have no mins");
     const int nb_eff = (FPSCALE && nb > 0) ? nb : NB;
 
     const int32_t * bsums = src1.bsums;
@@ -453,8 +454,9 @@ static void tiled_run_micro_vnni256_8x8(const tiled_tile_src0 & src0, const tile
 
         // int correction: s1_acc += scales*(raw - BIAS*bsums)
         if constexpr (FPSCALE) {
-            // weight scale (per 64) * activation scale (per 32, one per column lane)
-            const __m256 d32v = _mm256_loadu_ps(&src1.d32[(seff * (TILED_TILE_K / 32) + s * NH + h) * bs_stride + jc]);
+            // weight scale (per subblock) * activation scale (per 32, one per column lane)
+            const int d32_idx = (SUBBLK == 16) ? (s / 2) : (s * NH + h);
+            const __m256 d32v = _mm256_loadu_ps(&src1.d32[(seff * (TILED_TILE_K / 32) + d32_idx) * bs_stride + jc]);
             for (int t = 0; t < NUM_ROWS; t++) {
                 const int ar = i0 + t;
                 __m256i rawi = acc16[t];
@@ -944,7 +946,14 @@ void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & s
         tiled_run_microtile_vnni<SUBBLK, HAS_MIN, BIAS, 0, FPSCALE>(src0, src1, i0, j0, num_k, slab, buf, buf_stride, nb);
     }
 #elif defined(__AVXVNNI__) && defined(__AVX2__)
-    if (tiled_vnni256_enabled()) {
+    if constexpr (FPSCALE && SUBBLK == 16) {
+        // the 16-wide fp-scale path has no AVX2 fallback
+        if (standard) {
+            tiled_run_microtile_vnni256<SUBBLK, HAS_MIN, BIAS, 1, FPSCALE>(src0, src1, i0, j0, num_k, slab, buf, buf_stride, nb);
+        } else {
+            tiled_run_microtile_vnni256<SUBBLK, HAS_MIN, BIAS, 0, FPSCALE>(src0, src1, i0, j0, num_k, slab, buf, buf_stride, nb);
+        }
+    } else if (tiled_vnni256_enabled()) {
         if (standard) {
             tiled_run_microtile_vnni256<SUBBLK, HAS_MIN, BIAS, 1, FPSCALE>(src0, src1, i0, j0, num_k, slab, buf, buf_stride, nb);
         } else {
@@ -1007,6 +1016,11 @@ template void tiled_run_microtile<32, false, 128, false, true>(const tiled_tile_
 // q2_0: per-64-block fp16 scale (fp-scale path), exact int codes with BIAS=1
 template void tiled_run_microtile<64, false, 1, false, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                       int i0, int j0, int num_k, int slab, float * buf, int buf_stride, int nb);
+#if defined(__AVX512VNNI__) || defined(__AVXVNNI__)
+// nvfp4: per-16-block UE4M3 scale (fp-scale path), 4-bit codes with BIAS=128
+template void tiled_run_microtile<16, false, 128, false, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+                                                       int i0, int j0, int num_k, int slab, float * buf, int buf_stride, int nb);
+#endif
 
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))

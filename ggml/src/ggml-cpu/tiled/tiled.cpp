@@ -2,6 +2,7 @@
 #include "tiled-kernel.h"
 
 #include "ggml-cpu-impl.h"
+#include "simd-mappings.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 
@@ -174,8 +175,8 @@ static void tiled_unpack_src0(const block_q4_K * rows, int64_t row_stride, int n
             const int s_off = r * nb_stride + slab * NB;
             const block_q4_K & x = rows[r * row_stride + slab];
 
-            tile->d[d_off]    = ggml_fp16_to_fp32(x.data.data.d);
-            tile->dmin[d_off] = ggml_fp16_to_fp32(x.data.data.dmin);
+            tile->d[d_off]    = GGML_CPU_FP16_TO_FP32(x.data.data.d);
+            tile->dmin[d_off] = GGML_CPU_FP16_TO_FP32(x.data.data.dmin);
 
             uint32_t utmp[4];
             memcpy(utmp, x.scales, 12);
@@ -219,8 +220,8 @@ static void tiled_unpack_src0(const block_q5_K * rows, int64_t row_stride, int n
             const int s_off = r * nb_stride + slab * NB;
             const block_q5_K & x = rows[r * row_stride + slab];
 
-            tile->d[d_off]    = ggml_fp16_to_fp32(x.data.data.d);
-            tile->dmin[d_off] = ggml_fp16_to_fp32(x.data.data.dmin);
+            tile->d[d_off]    = GGML_CPU_FP16_TO_FP32(x.data.data.d);
+            tile->dmin[d_off] = GGML_CPU_FP16_TO_FP32(x.data.data.dmin);
 
             uint32_t utmp[4];
             memcpy(utmp, x.scales, 12);
@@ -268,7 +269,7 @@ static void tiled_unpack_src0(const block_q6_K * rows, int64_t row_stride, int n
             const int q_off = r * qk_stride + slab * TILED_TILE_K;
             const int s_off = r * nb_stride + slab * NB;
             const block_q6_K & x = rows[r * row_stride + slab];
-            tile->d[d_off] = ggml_fp16_to_fp32(x.d);
+            tile->d[d_off] = GGML_CPU_FP16_TO_FP32(x.d);
 
             // 6-bit code = 4 low bits (ql) | 2 high bits (qh); see ggml_vec_dot_q6_K_q8_K_generic
             // per half the lanes are [ql lo(0:32)] [ql lo(32:64)] [ql hi(0:32)] [ql hi(32:64)]
@@ -299,7 +300,7 @@ static void tiled_unpack_src0(const block_q3_K * rows, int64_t row_stride, int n
             const int q_off = r * qk_stride + slab * TILED_TILE_K;
             const int s_off = r * nb_stride + slab * NB;
             const block_q3_K & x = rows[r * row_stride + slab];
-            tile->d[d_off] = ggml_fp16_to_fp32(x.d);
+            tile->d[d_off] = GGML_CPU_FP16_TO_FP32(x.d);
 
             // 3-bit code = 2 low bits (qs) | (1 high bit from hmask << 2)
             // element e (0..255): half=e>>7, el=e&127, group=el>>5, l=el&31
@@ -346,8 +347,8 @@ static void tiled_unpack_src0(const block_q2_K * rows, int64_t row_stride, int n
             const int q_off = r * qk_stride + slab * TILED_TILE_K;
             const int s_off = r * nb_stride + slab * NB;
             const block_q2_K & x = rows[r * row_stride + slab];
-            tile->d[d_off]    = ggml_fp16_to_fp32(x.data.data.d);
-            tile->dmin[d_off] = ggml_fp16_to_fp32(x.data.data.dmin);
+            tile->d[d_off]    = GGML_CPU_FP16_TO_FP32(x.data.data.d);
+            tile->dmin[d_off] = GGML_CPU_FP16_TO_FP32(x.data.data.dmin);
 
             // 2-bit code: element e -> half=e>>7, el=e&127
             //   byte = half*32 + (el & 31), shift = 2*(el >> 5)
@@ -397,7 +398,7 @@ static void tiled_unpack_src0(const block_iq4_xs * rows, int64_t row_stride, int
             const int q_off = r * qk_stride + slab * TILED_TILE_K;
             const int s_off = r * nb_stride + slab * NB;
             const block_iq4_xs & x = rows[r * row_stride + slab];
-            tile->d[d_off] = ggml_fp16_to_fp32(x.d);
+            tile->d[d_off] = GGML_CPU_FP16_TO_FP32(x.d);
 
             // 6-bit scale per 32, stored as (ls - 32); same extraction as dequantize_row_iq4_xs
             for (int s = 0; s < NB; s++) {
@@ -433,7 +434,7 @@ static void tiled_unpack_src0(const block_iq2_xxs * rows, int64_t row_stride, in
             const int q_off = r * qk_stride + slab * TILED_TILE_K;
             const int s_off = r * nb_stride + slab * NB;
             const block_iq2_xxs & x = rows[r * row_stride + slab];
-            tile->d[d_off] = ggml_fp16_to_fp32(x.d) * 0.125f;
+            tile->d[d_off] = GGML_CPU_FP16_TO_FP32(x.d) * 0.125f;
 
             uint32_t aux32[2];
             const uint8_t * aux8 = (const uint8_t *) aux32;
@@ -466,7 +467,7 @@ static void tiled_unpack_src0(const block_iq2_xs * rows, int64_t row_stride, int
             const int q_off = r * qk_stride + slab * TILED_TILE_K;
             const int s_off = r * nb_stride + slab * NB;
             const block_iq2_xs & x = rows[r * row_stride + slab];
-            tile->d[d_off] = ggml_fp16_to_fp32(x.d) * 0.125f;
+            tile->d[d_off] = GGML_CPU_FP16_TO_FP32(x.d) * 0.125f;
 
             uint64_t g[4];
             uint8_t signs4[4];
@@ -498,7 +499,7 @@ static void tiled_unpack_src0(const block_iq2_s * rows, int64_t row_stride, int 
             const int q_off = r * qk_stride + slab * TILED_TILE_K;
             const int s_off = r * nb_stride + slab * NB;
             const block_iq2_s & x = rows[r * row_stride + slab];
-            tile->d[d_off] = ggml_fp16_to_fp32(x.d) * 0.125f;
+            tile->d[d_off] = GGML_CPU_FP16_TO_FP32(x.d) * 0.125f;
 
             const uint8_t * qs = x.qs;
             const uint8_t * signs = x.qs + QK_K / 8; // packed sign bytes share the qs array, same as the reference
@@ -531,7 +532,7 @@ static void tiled_unpack_src0(const block_iq3_xxs * rows, int64_t row_stride, in
             const int q_off = r * qk_stride + slab * TILED_TILE_K;
             const int s_off = r * nb_stride + slab * NB;
             const block_iq3_xxs & x = rows[r * row_stride + slab];
-            tile->d[d_off] = ggml_fp16_to_fp32(x.d) * 0.25f;
+            tile->d[d_off] = GGML_CPU_FP16_TO_FP32(x.d) * 0.25f;
 
             const uint8_t * qs = x.qs;
             const uint8_t * scales_and_signs = x.qs + QK_K / 4; // 4 bytes per 32: code bits in the top nibble, signs in 7-bit chunks
@@ -566,7 +567,7 @@ static void tiled_unpack_src0(const block_iq3_s * rows, int64_t row_stride, int 
             const int q_off = r * qk_stride + slab * TILED_TILE_K;
             const int s_off = r * nb_stride + slab * NB;
             const block_iq3_s & x = rows[r * row_stride + slab];
-            tile->d[d_off] = ggml_fp16_to_fp32(x.d);
+            tile->d[d_off] = GGML_CPU_FP16_TO_FP32(x.d);
 
             const uint8_t * qs = x.qs;
             const uint8_t * qh = x.qh;
@@ -630,19 +631,28 @@ static void tiled_unpack_src0(const block_iq1_s * rows, int64_t row_stride, int 
             const int q_off = r * qk_stride + slab * TILED_TILE_K;
             const int s_off = r * nb_stride + slab * NB;
             const block_iq1_s & x = rows[r * row_stride + slab];
-            tile->d[d_off] = ggml_fp16_to_fp32(x.d) * 0.125f;
+            tile->d[d_off] = GGML_CPU_FP16_TO_FP32(x.d) * 0.125f;
 
             const uint8_t * qs = x.qs;
             for (int ib = 0; ib < QK_K / 32; ib++) {
                 const uint16_t hw = x.qh[ib];
                 tile->scales[s_off + ib] = (int32_t) (2 * ((hw >> 12) & 7) + 1);
                 const int8_t delta = (hw & 0x8000) ? -1 : 1;
-                // the 3 high bits of each grid index land at bits 8..10 of the table index, so one
-                // shift plus one mask replace the extract-shift-or per index
+                // the 3 high bits of each grid index land at bits 8..10 of the table index
+#if defined(__BMI2__)
+                const uint64_t packed = _pdep_u64(*(const uint32_t *) qs, 0x00ff00ff00ff00ffULL) |
+                                        _pdep_u64(hw, 0x700070007000700ULL);
+                const uint16_t * idx = (const uint16_t *) &packed;
+                const int i0 = idx[0];
+                const int i1 = idx[1];
+                const int i2 = idx[2];
+                const int i3 = idx[3];
+#else
                 const int i0 = qs[0] | ((hw << 8) & 0x700);
                 const int i1 = qs[1] | ((hw << 5) & 0x700);
                 const int i2 = qs[2] | ((hw << 2) & 0x700);
                 const int i3 = qs[3] | ((hw >> 1) & 0x700);
+#endif
 #if defined(__AVX2__)
                 // 4 grid entries fill one 256-bit register: 32 contiguous codes
                 const __m256i e = _mm256_set_epi64x(gridexp[i3], gridexp[i2], gridexp[i1], gridexp[i0]);
@@ -682,7 +692,7 @@ static void tiled_unpack_src0(const block_iq1_m * rows, int64_t row_stride, int 
             const uint16_t * sc = (const uint16_t *) x.scales;
             iq1m_scale_t scale;
             scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
-            tile->d[d_off] = ggml_fp16_to_fp32(scale.f16) * 0.125f;
+            tile->d[d_off] = GGML_CPU_FP16_TO_FP32(scale.f16) * 0.125f;
 
             const uint8_t * qs = x.qs;
             const uint8_t * qh = x.qh;
@@ -749,10 +759,71 @@ static void tiled_unpack_src0(const block_q2_0 * rows, int64_t row_stride, int n
                         dst[k] = (x.qs[k >> 2] >> (2 * (k & 3))) & 3;
                     }
 #endif
-                    tile->fscales[s_off + s] = ggml_fp16_to_fp32(x.d);
+                    tile->fscales[s_off + s] = GGML_CPU_FP16_TO_FP32(x.d);
                 } else {
                     memset(dst, 0, QK2_0);
                     tile->fscales[s_off + s] = 0.0f;
+                }
+            }
+        }
+    }
+}
+
+// nvfp4: 4-bit E2M1 codes, four UE4M3 scales per 64-wide block, no min.
+// codes stored as (kvalues_fp4 + 128), matching BIAS = 128.
+static void tiled_unpack_src0(const block_nvfp4 * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k, int k_rem = 0, int nb = 0) {
+    GGML_ASSERT(n_rows <= TILED_TILE_ROWS);
+    GGML_UNUSED(nb);
+    constexpr int NB  = TILED_TILE_K / QK_NVFP4;      // 4 blocks per 256-slab
+    constexpr int NBS = TILED_TILE_K / QK_NVFP4_SUB;  // 16 subblocks per 256-slab
+    constexpr int NSB = QK_NVFP4 / QK_NVFP4_SUB;      // 4 subblocks per block
+
+    static const uint8_t lut[16] = {
+        128, 129, 130, 131, 132, 134, 136, 140,
+        128, 127, 126, 125, 124, 122, 120, 116,
+    };
+
+#if defined(__AVX2__)
+    const __m128i lut128 = _mm_loadu_si128((const __m128i *) lut);
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+#endif
+
+    const int qk_stride = num_k * TILED_TILE_K;
+    const int nb_stride = NBS * num_k;
+    const int n_real = (k_rem > 0 ? k_rem : TILED_TILE_K) / QK_NVFP4;
+
+    for (int slab = 0; slab < num_k; slab++) {
+        const int slab_real = (slab == num_k - 1) ? n_real : NB;
+        for (int r = 0; r < n_rows; r++) {
+            const int d_off = slab * TILED_MICRO + r;
+            const int q_off = r * qk_stride + slab * TILED_TILE_K;
+            const int s_off = r * nb_stride + slab * NBS;
+            tile->d[d_off] = 1.0f;
+            for (int b = 0; b < NB; b++) {
+                uint8_t * dst = &tile->q[q_off + b * QK_NVFP4];
+                if (b < slab_real) {
+                    const block_nvfp4 & x = rows[r * row_stride + slab * NB + b];
+                    for (int s = 0; s < NSB; s++) {
+                        tile->fscales[s_off + b * NSB + s] = GGML_CPU_UE4M3_TO_FP32(x.d[s]);
+                        const uint8_t * qs = x.qs + s * (QK_NVFP4_SUB / 2);
+#if defined(__AVX2__)
+                        const __m128i v = _mm_loadl_epi64((const __m128i *) qs);
+                        const __m128i lo = _mm_and_si128(v, m4);
+                        const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), m4);
+                        const __m128i out = _mm_unpacklo_epi64(_mm_shuffle_epi8(lut128, lo), _mm_shuffle_epi8(lut128, hi));
+                        _mm_storeu_si128((__m128i *) (dst + s * QK_NVFP4_SUB), out);
+#else
+                        for (int j = 0; j < QK_NVFP4_SUB / 2; j++) {
+                            dst[s * QK_NVFP4_SUB + j] = lut[qs[j] & 0x0F];
+                            dst[s * QK_NVFP4_SUB + j + QK_NVFP4_SUB / 2] = lut[qs[j] >> 4];
+                        }
+#endif
+                    }
+                } else {
+                    memset(dst, 128, QK_NVFP4);
+                    for (int s = 0; s < NSB; s++) {
+                        tile->fscales[s_off + b * NSB + s] = 0.0f;
+                    }
                 }
             }
         }
@@ -781,7 +852,7 @@ static void tiled_unpack_src0(const block_q8_0 * rows, int64_t row_stride, int n
 #else
                 for (int k = 0; k < QK8_0; k++) { dst[k] = (uint8_t) (x.qs[k] + 128); }
 #endif
-                tile->fscales[s_off + s] = ggml_fp16_to_fp32(x.d);
+                tile->fscales[s_off + s] = GGML_CPU_FP16_TO_FP32(x.d);
             }
         }
     }
@@ -870,7 +941,7 @@ static void tiled_unpack_src1_q8_0(const block_q8_0 * const * rows, int n_rows, 
             for (int b = 0; b < nb32; b++) {
                 if (b < n_real) {
                     memcpy(q + b*32, src[b].qs, 32);
-                    tile->d32[(slab * nb32 + b) * bs_stride + r] = ggml_fp16_to_fp32(src[b].d);
+                    tile->d32[(slab * nb32 + b) * bs_stride + r] = GGML_CPU_FP16_TO_FP32(src[b].d);
                     tile->bsums[(slab * n16 + 2*b + 0) * bs_stride + r] = tiled_sum_i8_16(src[b].qs + 0);
                     tile->bsums[(slab * n16 + 2*b + 1) * bs_stride + r] = tiled_sum_i8_16(src[b].qs + 16);
                 } else {
@@ -952,12 +1023,16 @@ static bool ggml_tiled_supported(const struct ggml_tensor * src0,
 #else
             return false;
 #endif
+#if defined(__AVX512VNNI__) || defined(__AVXVNNI__)
+        case GGML_TYPE_NVFP4:
+            break; // 16-wide fp-scale path only exists on VNNI
+#endif
         default:
             return false;
     }
-    // q2_0 uses 64-wide blocks; its unpack handles a ragged last slab
-    if (src0->type == GGML_TYPE_Q2_0) {
-        if (src0->ne[0] % QK2_0 != 0) {
+    // q2_0 and nvfp4 use 64-wide blocks; their unpack handles a ragged last slab
+    if (src0->type == GGML_TYPE_Q2_0 || src0->type == GGML_TYPE_NVFP4) {
+        if (src0->ne[0] % ggml_blck_size(src0->type) != 0) {
             return false;
         }
     } else if (src0->ne[0] % TILED_TILE_K != 0) {
@@ -988,8 +1063,8 @@ size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst) {
     if (! ggml_tiled_supported(dst->src[0], dst->src[1])) {
         return 0; // unsupported, don't allocate
     }
-    if (dst->op == GGML_OP_MUL_MAT && dst->src[0]->type == GGML_TYPE_Q2_0) {
-        return 0; // dense q2_0 still uses the vec_dot path
+    if (dst->op == GGML_OP_MUL_MAT && (dst->src[0]->type == GGML_TYPE_Q2_0 || dst->src[0]->type == GGML_TYPE_NVFP4)) {
+        return 0; // dense q2_0/nvfp4 still use the vec_dot path
     }
     return 64 + n_tasks * ggml_tiled_ws_size();  // 64 for alignment plus one workspace slot per thread
 }
@@ -1198,10 +1273,10 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
         for (int64_t k0 = 0; k0 < ne00; k0 += k_extent) {
             const int kstart = (int) (k0 / TILED_TILE_K);
             const int k_rem = (int) MIN(TILED_TILE_K, ne00 - (k0 + (int64_t) (num_k - 1) * TILED_TILE_K));
-            const int nb_last = (k_rem < TILED_TILE_K) ? k_rem / (int) ggml_blck_size(src0->type) : 0;
+            const int nb_last = (k_rem < TILED_TILE_K) ? k_rem / SUBBLK : 0;
             // activation: one 16-row band (nrows <= 16). Unpack the whole k_extent chunk (all
             // slabs) so each activation row is a long stream, then repack each slab in place
-            if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0>) {
+            if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0> || std::is_same_v<B, block_nvfp4>) {
                 tiled_unpack_src1_q8_0((const block_q8_0 * const *) rows, nrows, &ws->src1, kstart, num_k, k_rem);
             } else {
                 tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kstart, num_k);
@@ -1213,7 +1288,7 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
             for (int64_t ir0 = r; ir0 < r_end; ir0 += TILED_MICRO) {
                 const int n0 = (int) MIN(TILED_MICRO, r_end - ir0);
                 const B * wbase = (const B *) (src0_cur + ir0 * src0->nb[1] + kstart * src0_slab_bs);
-                if constexpr (std::is_same_v<B, block_q2_0>) {
+                if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_nvfp4>) {
                     tiled_unpack_src0(wbase, src0_stride, n0, &ws->src0, num_k, k_rem, nb_last);
                 } else {
                     tiled_unpack_src0(wbase, src0_stride, n0, &ws->src0, num_k);
@@ -1221,7 +1296,7 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
                 tiled_repack_src0<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS && !tiled_vnni_active());
                 float * buf = ws->acc + (ir0 - r) * acc_stride;
                 for (int slab = 0; slab < num_k; slab++) {
-                    const int nb = (slab == num_k - 1 && k_rem < TILED_TILE_K) ? k_rem / (int) ggml_blck_size(src0->type) : 0;
+                    const int nb = (slab == num_k - 1 && k_rem < TILED_TILE_K) ? k_rem / SUBBLK : 0;
                     tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, acc_stride, nb);
                 }
             }
@@ -1231,14 +1306,14 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
         for (int64_t ib = 0; ib < ne00; ib += TILED_TILE_K) {
             const int kblk = (int) (ib / TILED_TILE_K);
             const int k_rem = (int) MIN(TILED_TILE_K, ne00 - ib);
-            const int nb = (k_rem < TILED_TILE_K) ? k_rem / (int) ggml_blck_size(src0->type) : 0;
-            if constexpr (std::is_same_v<B, block_q2_0>) {
-                tiled_unpack_src0((const block_q2_0 *) (src0_cur + r * src0->nb[1] + kblk * src0_slab_bs), src0_stride, n_src0, &ws->src0, 1, k_rem, nb);
+            const int nb = (k_rem < TILED_TILE_K) ? k_rem / SUBBLK : 0;
+            if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_nvfp4>) {
+                tiled_unpack_src0((const B *) (src0_cur + r * src0->nb[1] + kblk * src0_slab_bs), src0_stride, n_src0, &ws->src0, 1, k_rem, nb);
             } else {
                 tiled_unpack_src0((const B *) (src0_cur + r * src0->nb[1] + kblk * src0_slab_bs), src0_stride, n_src0, &ws->src0, 1);
             }
             tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS && !tiled_vnni_active());
-            if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0>) {
+            if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0> || std::is_same_v<B, block_nvfp4>) {
                 tiled_unpack_src1_q8_0((const block_q8_0 * const *) rows, nrows, &ws->src1, kblk, 1, k_rem);
             } else {
                 tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kblk, 1);
@@ -1469,7 +1544,7 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
                     const int k_rem = (int) MIN(TILED_TILE_K, ne00 - (k0 + (int64_t) (num_k - 1) * TILED_TILE_K));
                     // activation: one 16-row band (n_src1 <= 16). Unpack the whole k_extent chunk
                     // (all slabs) so each activation row is a long stream, then repack each slab in place
-                    if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0>) {
+                    if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0> || std::is_same_v<B, block_nvfp4>) {
                         tiled_unpack_src1_q8_0((const block_q8_0 * const *) rows, n_src1, &ws->src1, kstart, num_k, k_rem);
                     } else {
                         tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kstart, num_k);
@@ -1494,10 +1569,10 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
                 for (int64_t ib = 0; ib < ne00; ib += TILE) {
                     const int kblk = (int) (ib / TILE);
                     const int k_rem = (int) MIN(TILE, ne00 - ib);
-                    const int nb = (k_rem < TILE) ? k_rem / (int) ggml_blck_size(src0->type) : 0;
+                    const int nb = (k_rem < TILE) ? k_rem / SUBBLK : 0;
                     tiled_unpack_src0((const B *) (src0_row + iir0 * nb01 + kblk * src0_slab_bs), src0_stride, n_src0, &ws->src0, 1);
                     tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS && !tiled_vnni_active());
-                    if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0>) {
+                    if constexpr (std::is_same_v<B, block_q2_0> || std::is_same_v<B, block_q8_0> || std::is_same_v<B, block_nvfp4>) {
                         tiled_unpack_src1_q8_0((const block_q8_0 * const *) rows, n_src1, &ws->src1, kblk, 1, k_rem);
                     } else {
                         tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kblk, 1);
@@ -1719,6 +1794,10 @@ static bool ggml_tiled_matmul_type_dispatch(const struct ggml_compute_params * p
             return tiled_matmul_dispatch<block_q8_0, 32, false, 128, false, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
         case GGML_TYPE_Q2_0:
             return tiled_matmul_dispatch<block_q2_0, 64, false, 1, false, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
+#if defined(__AVX512VNNI__) || defined(__AVXVNNI__)
+        case GGML_TYPE_NVFP4:
+            return tiled_matmul_dispatch<block_nvfp4, 16, false, 128, false, true>(params, dst, expert_rows, cur_a, cne1, chunk_ctr, scratch);
+#endif
         default:
             return false;
     }
@@ -1745,8 +1824,8 @@ bool ggml_compute_forward_mul_mat_tiled(
     if (!ggml_tiled_supported(dst->src[0], dst->src[1])) {
         return false;
     }
-    // q2_0 tiled needs the padded Q8_K activation copy that only MUL_MAT_ID prepares
-    if (dst->src[0]->type == GGML_TYPE_Q2_0) {
+    // q2_0/nvfp4 tiled needs the padded activation copy that only MUL_MAT_ID prepares
+    if (dst->src[0]->type == GGML_TYPE_Q2_0 || dst->src[0]->type == GGML_TYPE_NVFP4) {
         return false;
     }
     if (!ggml_tiled_min_batch(dst->src[1]->ne[1])) {
