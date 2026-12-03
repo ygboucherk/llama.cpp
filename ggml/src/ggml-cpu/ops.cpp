@@ -4363,6 +4363,33 @@ void ggml_compute_forward_rms_norm_mul_fused(
     }
 }
 
+// Fused SIGMOID + MUL: dst = x * sigmoid(y), with x and y of the same shape
+void ggml_compute_forward_mul_sigmoid_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * sig = dst->src[0]->op == GGML_OP_UNARY &&
+                              ggml_get_unary_op(dst->src[0]) == GGML_UNARY_OP_SIGMOID ? dst->src[0] : dst->src[1];
+    const ggml_tensor * x   = dst->src[0] == sig ? dst->src[1] : dst->src[0];
+
+    GGML_ASSERT(sig->op == GGML_OP_UNARY && ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && sig->src[0]->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(x, dst) && ggml_are_same_shape(sig->src[0], dst));
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(sig->src[0]) && ggml_is_contiguous(dst));
+
+    const int64_t n  = ggml_nelements(dst);
+    const int64_t dr = (n + params->nth - 1) / params->nth;
+    const int64_t i0 = dr * params->ith;
+    const int64_t i1 = i0 + dr < n ? i0 + dr : n;
+
+    const float * xp = (const float *) x->data;
+    const float * yp = (const float *) sig->src[0]->data;
+    float       * zp = (float *)       dst->data;
+
+    for (int64_t i = i0; i < i1; ++i) {
+        zp[i] = xp[i] / (1.0f + expf(-yp[i]));
+    }
+}
+
 static void ggml_compute_forward_rms_norm_back_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {

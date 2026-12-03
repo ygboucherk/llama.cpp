@@ -3277,6 +3277,28 @@ static int ggml_cpu_try_fuse_ops(
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) {
+        // SIGMOID + MUL fusion
+        const enum ggml_op fuse_ops[] = { GGML_OP_UNARY, GGML_OP_MUL };
+        if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
+            struct ggml_tensor * mul_node = cgraph->nodes[node_n + 1];
+            const struct ggml_tensor * mul_x = (mul_node->src[0] == node)
+                ? mul_node->src[1] : mul_node->src[0];
+            if (node->src[0]->type == GGML_TYPE_F32 &&
+                mul_x->type        == GGML_TYPE_F32 &&
+                mul_node->type     == GGML_TYPE_F32 &&
+                ggml_are_same_shape(mul_node, node->src[0]) &&
+                ggml_are_same_shape(mul_node, mul_x) &&
+                ggml_is_contiguous(node->src[0]) &&
+                ggml_is_contiguous(mul_x) &&
+                ggml_is_contiguous(mul_node)) {
+
+                ggml_compute_forward_mul_sigmoid_fused(params, mul_node);
+                return 1;
+            }
+        }
+    }
+
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };

@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <type_traits>
+#include <vector>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -317,32 +318,45 @@ static void inkling2_relbias_gather(const struct ggml_compute_params * params,
 
 // short convolution: the stored history, the conv, the residual and the output scale in one pass,
 // plus the state store the graph orders right after the concat it elides
-// CONCAT CPY SSM_CONV RESHAPE ADD SCALE
+// CONCAT CPY SSM_CONV RESHAPE ADD SCALE [ADD]
 static constexpr int INKLING2_CONV_MAX_TAPS = 64;
 
-static bool inkling2_match_conv(const struct ggml_cgraph * cgraph, int i) {
-    const int out = i + 5;
-    if (!ggml_can_fuse_subgraph(cgraph, i, {
-                GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV,
-                GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE }, { out })) {
+static size_t inkling2_view_offset(const struct ggml_tensor * view) {
+    size_t off = 0;
+    memcpy(&off, view->op_params, sizeof(off));
+    return off;
+}
+
+static bool inkling2_match_conv_base(const struct ggml_cgraph * cgraph, int i,
+                                     const struct ggml_tensor * & concat,
+                                     const struct ggml_tensor * & store,
+                                     const struct ggml_tensor * & conv,
+                                     const struct ggml_tensor * & res,
+                                     const struct ggml_tensor * & past,
+                                     const struct ggml_tensor * & cur,
+                                     const struct ggml_tensor * & w,
+                                     const struct ggml_tensor * & cell) {
+    if (i + 3 >= cgraph->n_nodes) {
         return false;
     }
 
-    const struct ggml_tensor * concat = cgraph->nodes[i + 0];
-    const struct ggml_tensor * store  = cgraph->nodes[i + 1];
-    const struct ggml_tensor * conv   = cgraph->nodes[i + 2];
-    const struct ggml_tensor * res    = cgraph->nodes[i + 3];
-    const struct ggml_tensor * add    = cgraph->nodes[i + 4];
-    const struct ggml_tensor * dst    = cgraph->nodes[i + 5];
+    concat = cgraph->nodes[i + 0];
+    store  = cgraph->nodes[i + 1];
+    conv   = cgraph->nodes[i + 2];
+    res    = cgraph->nodes[i + 3];
 
-    const struct ggml_tensor * past = concat->src[0];
-    const struct ggml_tensor * cur  = concat->src[1];
-    const struct ggml_tensor * w    = conv->src[1];
-    const struct ggml_tensor * cell = store->src[1];
+    if (concat->op != GGML_OP_CONCAT || store->op != GGML_OP_CPY ||
+        conv->op != GGML_OP_SSM_CONV || res->op != GGML_OP_RESHAPE) {
+        return false;
+    }
+
+    past = concat->src[0];
+    cur  = concat->src[1];
+    w    = conv->src[1];
+    cell = store->src[1];
 
     if (ggml_get_op_params_i32(concat, 0) != 0 || conv->src[0] != concat || res->view_src != conv ||
-        add->src[1] != res || add->src[0]->data != cur->data ||
-        !ggml_are_same_shape(add->src[0], dst) || store->src[0]->view_src != concat) {
+        store->src[0]->view_src != concat) {
         return false;
     }
     // the taps of a channel are contiguous in the history and the conv reads channels in groups of 8
@@ -350,11 +364,10 @@ static bool inkling2_match_conv(const struct ggml_cgraph * cgraph, int i) {
         cur->type != GGML_TYPE_F32 || cur->nb[1] != sizeof(float) ||
         w->type != GGML_TYPE_F32 || w->nb[0] != sizeof(float) ||
         cell->type != GGML_TYPE_F32 || cell->nb[0] != sizeof(float) ||
-        dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
         w->ne[0] != past->ne[0] + 1 || w->ne[0] < 2 || w->ne[0] > INKLING2_CONV_MAX_TAPS ||
-        past->ne[1] != dst->ne[0] || past->ne[2] != cur->ne[2] ||
-        w->ne[1] != dst->ne[0] || cur->ne[0] < 1 || cur->ne[1] != dst->ne[0] ||
-        dst->ne[1] != cur->ne[0]*cur->ne[2] || cur->ne[3] != 1 ||
+        past->ne[1] != res->ne[0] || past->ne[2] != cur->ne[2] ||
+        w->ne[1] != res->ne[0] || cur->ne[0] < 1 || cur->ne[1] != res->ne[0] ||
+        res->ne[1] != cur->ne[0]*cur->ne[2] || cur->ne[3] != 1 ||
         cell->ne[0] != past->ne[0]*past->ne[1] || cell->ne[1] != past->ne[2]) {
         return false;
     }
@@ -362,13 +375,245 @@ static bool inkling2_match_conv(const struct ggml_cgraph * cgraph, int i) {
     return true;
 }
 
-static void inkling2_conv(const struct ggml_compute_params * params,
-                          const struct ggml_tensor * past,
-                          const struct ggml_tensor * cur,
-                          const struct ggml_tensor * w,
-                          const struct ggml_tensor * cell,
-                          float scale,
-                          struct ggml_tensor * dst) {
+static bool inkling2_match_conv(const struct ggml_cgraph * cgraph, int i,
+                                const struct ggml_tensor * & residual, int & n_nodes) {
+    const struct ggml_tensor * concat;
+    const struct ggml_tensor * store;
+    const struct ggml_tensor * conv;
+    const struct ggml_tensor * res;
+    const struct ggml_tensor * past;
+    const struct ggml_tensor * cur;
+    const struct ggml_tensor * w;
+    const struct ggml_tensor * cell;
+
+    if (!inkling2_match_conv_base(cgraph, i, concat, store, conv, res, past, cur, w, cell)) {
+        return false;
+    }
+    if (i + 5 >= cgraph->n_nodes) {
+        return false;
+    }
+
+    const struct ggml_tensor * add   = cgraph->nodes[i + 4];
+    const struct ggml_tensor * scale = cgraph->nodes[i + 5];
+
+    if (add->op != GGML_OP_ADD || add->src[1] != res || add->src[0]->data != cur->data ||
+        scale->op != GGML_OP_SCALE || scale->src[0] != add ||
+        !ggml_are_same_shape(add->src[0], scale)) {
+        return false;
+    }
+
+    int out = i + 5;
+    residual = nullptr;
+
+    if (i + 6 < cgraph->n_nodes && cgraph->nodes[i + 6]->op == GGML_OP_ADD) {
+        const struct ggml_tensor * r = cgraph->nodes[i + 6];
+        if (r->src[0] == scale) {
+            residual = r->src[1];
+            out = i + 6;
+        } else if (r->src[1] == scale) {
+            residual = r->src[0];
+            out = i + 6;
+        }
+    }
+
+    const struct ggml_tensor * dst = cgraph->nodes[out];
+    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || !ggml_are_same_shape(dst, res)) {
+        return false;
+    }
+    if (residual && (residual->type != GGML_TYPE_F32 || !ggml_is_contiguous(residual) ||
+                     !ggml_are_same_shape(residual, dst))) {
+        return false;
+    }
+
+    int idxs[7] = { i + 0, i + 1, i + 2, i + 3, i + 4, i + 5, out };
+    const enum ggml_op ops[7] = { GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV,
+                                  GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_ADD };
+    const int count = out - i + 1;
+
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, count, ops, &out, 1)) {
+        return false;
+    }
+
+    n_nodes = out - i;
+    return true;
+}
+
+// dynamic short convolution: the four input-dependent taps of a full-attention K/V layer
+// CONCAT CPY SSM_CONV RESHAPE [VIEW TRANSPOSE CONT RESHAPE (RESHAPE dynamic) VIEW MUL RESHAPE ADD]^n ADD SCALE [ADD]
+static bool inkling2_match_conv_dynamic(const struct ggml_cgraph * cgraph, int i,
+                                        const struct ggml_tensor * & dynamic,
+                                        const struct ggml_tensor * & residual, int & n_nodes) {
+    const struct ggml_tensor * concat;
+    const struct ggml_tensor * store;
+    const struct ggml_tensor * conv;
+    const struct ggml_tensor * res;
+    const struct ggml_tensor * past;
+    const struct ggml_tensor * cur;
+    const struct ggml_tensor * w;
+    const struct ggml_tensor * cell;
+
+    dynamic  = nullptr;
+    residual = nullptr;
+
+    if (!inkling2_match_conv_base(cgraph, i, concat, store, conv, res, past, cur, w, cell)) {
+        return false;
+    }
+
+    const int64_t nc = w->ne[0];
+    const int64_t nch = res->ne[0];
+
+    std::vector<int>         idxs;
+    std::vector<enum ggml_op> ops;
+    idxs.reserve(7 + 8*nc);
+    ops.reserve(7 + 8*nc);
+
+    for (int j = 0; j < 4; ++j) {
+        idxs.push_back(i + j);
+        ops.push_back(cgraph->nodes[i + j]->op);
+    }
+
+    int idx = i + 4;
+    const struct ggml_tensor * dyn3 = nullptr;
+    const struct ggml_tensor * prev = res;
+
+    for (int64_t lag = 0; lag < nc; ++lag) {
+        if (idx + (lag == 0 ? 9 : 8) > cgraph->n_nodes) {
+            return false;
+        }
+
+        const struct ggml_tensor * win = cgraph->nodes[idx];
+        if (win->op != GGML_OP_VIEW || win->view_src != concat ||
+            inkling2_view_offset(win) != (size_t) (nc - 1 - lag)*concat->nb[0] ||
+            win->ne[0] != cur->ne[0] || win->ne[1] != cur->ne[1] || win->ne[2] != cur->ne[2]) {
+            return false;
+        }
+        idxs.push_back(idx++); ops.push_back(GGML_OP_VIEW);
+
+        const struct ggml_tensor * tr = cgraph->nodes[idx];
+        if (tr->op != GGML_OP_TRANSPOSE || tr->src[0] != win) {
+            return false;
+        }
+        idxs.push_back(idx++); ops.push_back(GGML_OP_TRANSPOSE);
+
+        const struct ggml_tensor * cont = cgraph->nodes[idx];
+        if (cont->op != GGML_OP_CONT || cont->src[0] != tr) {
+            return false;
+        }
+        idxs.push_back(idx++); ops.push_back(GGML_OP_CONT);
+
+        const struct ggml_tensor * win3 = cgraph->nodes[idx];
+        if (win3->op != GGML_OP_RESHAPE || win3->src[0] != cont ||
+            win3->ne[0]*win3->ne[1]*win3->ne[2] != cur->ne[0]*cur->ne[1]*cur->ne[2]) {
+            return false;
+        }
+        idxs.push_back(idx++); ops.push_back(GGML_OP_RESHAPE);
+
+        if (lag == 0) {
+            if (idx >= cgraph->n_nodes || cgraph->nodes[idx]->op != GGML_OP_RESHAPE) {
+                return false;
+            }
+            dyn3 = cgraph->nodes[idx];
+            if (dyn3->type != GGML_TYPE_F32 || dyn3->nb[0] != sizeof(float) ||
+                dyn3->ne[0] != nc || dyn3->ne[1] < 1 || dyn3->ne[2] != cur->ne[0]*cur->ne[2]) {
+                return false;
+            }
+            const int64_t n_heads = dyn3->ne[1];
+            if (nch % n_heads != 0 || (nch / n_heads) % 8 != 0) {
+                return false;
+            }
+            idxs.push_back(idx++); ops.push_back(GGML_OP_RESHAPE);
+        }
+
+        const struct ggml_tensor * tap = cgraph->nodes[idx];
+        if (tap->op != GGML_OP_VIEW || tap->view_src != dyn3 ||
+            inkling2_view_offset(tap) != (size_t) lag*dyn3->nb[0] ||
+            tap->ne[0] != 1 || tap->ne[1] != dyn3->ne[1] || tap->ne[2] != dyn3->ne[2]) {
+            return false;
+        }
+        idxs.push_back(idx++); ops.push_back(GGML_OP_VIEW);
+
+        const struct ggml_tensor * mul = cgraph->nodes[idx];
+        if (mul->op != GGML_OP_MUL || mul->src[0] != win3 || mul->src[1] != tap) {
+            return false;
+        }
+        idxs.push_back(idx++); ops.push_back(GGML_OP_MUL);
+
+        const struct ggml_tensor * term = cgraph->nodes[idx];
+        if (term->op != GGML_OP_RESHAPE || term->src[0] != mul ||
+            term->ne[0] != res->ne[0] || term->ne[1] != res->ne[1]) {
+            return false;
+        }
+        idxs.push_back(idx++); ops.push_back(GGML_OP_RESHAPE);
+
+        const struct ggml_tensor * add = cgraph->nodes[idx];
+        if (add->op != GGML_OP_ADD || add->src[0] != prev || add->src[1] != term) {
+            return false;
+        }
+        prev = add;
+        idxs.push_back(idx++); ops.push_back(GGML_OP_ADD);
+    }
+
+    if (idx + 2 > cgraph->n_nodes) {
+        return false;
+    }
+
+    const struct ggml_tensor * add = cgraph->nodes[idx];
+    if (add->op != GGML_OP_ADD || add->src[0]->data != cur->data || add->src[1] != prev ||
+        !ggml_are_same_shape(add->src[0], res)) {
+        return false;
+    }
+    idxs.push_back(idx++); ops.push_back(GGML_OP_ADD);
+
+    const struct ggml_tensor * scale = cgraph->nodes[idx];
+    if (scale->op != GGML_OP_SCALE || scale->src[0] != add ||
+        scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) ||
+        !ggml_are_same_shape(scale, res)) {
+        return false;
+    }
+    idxs.push_back(idx++); ops.push_back(GGML_OP_SCALE);
+
+    int out = idx - 1;
+    if (idx < cgraph->n_nodes && cgraph->nodes[idx]->op == GGML_OP_ADD) {
+        const struct ggml_tensor * r = cgraph->nodes[idx];
+        if (r->src[0] == scale) {
+            residual = r->src[1];
+        } else if (r->src[1] == scale) {
+            residual = r->src[0];
+        }
+        if (residual) {
+            out = idx;
+            idxs.push_back(idx++); ops.push_back(GGML_OP_ADD);
+        }
+    }
+
+    const struct ggml_tensor * dst = cgraph->nodes[out];
+    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || !ggml_are_same_shape(dst, res)) {
+        return false;
+    }
+    if (residual && (residual->type != GGML_TYPE_F32 || !ggml_is_contiguous(residual) ||
+                     !ggml_are_same_shape(residual, dst))) {
+        return false;
+    }
+
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs.data(), (int) idxs.size(), ops.data(), &out, 1)) {
+        return false;
+    }
+
+    dynamic = dyn3;
+    n_nodes = out - i;
+    return true;
+}
+
+template <bool has_dynamic, bool has_residual>
+static void inkling2_conv_impl(const struct ggml_compute_params * params,
+                               const struct ggml_tensor * past,
+                               const struct ggml_tensor * cur,
+                               const struct ggml_tensor * w,
+                               const struct ggml_tensor * cell,
+                               const struct ggml_tensor * dynamic,
+                               const struct ggml_tensor * residual,
+                               float scale,
+                               struct ggml_tensor * dst) {
     const int64_t nc    = w->ne[0];       // taps, the last nc - 1 of them from the history
     const int64_t n_col = past->ne[0];    // stored taps
     const int64_t nch   = dst->ne[0];     // channels
@@ -381,6 +626,12 @@ static void inkling2_conv(const struct ggml_compute_params * params,
     const size_t pas_c = past->nb[1];
     const size_t pas_s = past->nb[2];
     const size_t cel_s = cell->nb[1];
+    const size_t res_t = has_residual ? residual->nb[1] : 0;
+
+    int64_t d_per_head = 0;
+    if constexpr (has_dynamic) {
+        d_per_head = nch / dynamic->ne[1];
+    }
 
     // channel groups of 8, one vector of accumulators per group
     const int64_t ng = (nch + 7) / 8;
@@ -391,6 +642,11 @@ static void inkling2_conv(const struct ggml_compute_params * params,
     for (int64_t g = g0; g < g1; ++g) {
         const int64_t c0 = 8*g;
         const int64_t n8 = MIN(8, nch - c0);
+
+        int64_t head = 0;
+        if constexpr (has_dynamic) {
+            head = c0 / d_per_head;
+        }
 
         // taps of the 8 channels, column i0 holds tap i0 of channels c0 .. c0+7
         float wtap[INKLING2_CONV_MAX_TAPS][8];
@@ -405,6 +661,16 @@ static void inkling2_conv(const struct ggml_compute_params * params,
 
             // the first taps still read the history
             for (int64_t t = 0; t < MIN(n_tok, n_col); ++t) {
+                const int64_t dyn_tok = s*n_tok + t;
+
+                float tap[INKLING2_CONV_MAX_TAPS];
+                if constexpr (has_dynamic) {
+                    for (int64_t i0 = 0; i0 < nc; ++i0) {
+                        tap[i0] = *(const float *) ((const char *) dynamic->data +
+                                (nc - 1 - i0)*dynamic->nb[0] + head*dynamic->nb[1] + dyn_tok*dynamic->nb[2]);
+                    }
+                }
+
                 for (int64_t j = 0; j < n8; ++j) {
                     const int64_t c = c0 + j;
                     float sum = 0.0f;
@@ -413,25 +679,51 @@ static void inkling2_conv(const struct ggml_compute_params * params,
                         const float   x   = idx < n_col
                             ? *(const float *) ((const char *) past->data + c*pas_c + s*pas_s + idx*sizeof(float))
                             : *(const float *) (cur_s0 + c*sizeof(float) + (idx - n_col)*cur_t);
-                        sum += x * wtap[i0][j];
+                        float wv = wtap[i0][j];
+                        if constexpr (has_dynamic) {
+                            wv += tap[i0];
+                        }
+                        sum += x * wv;
+                    }
+                    float res = 0.0f;
+                    if constexpr (has_residual) {
+                        res = *(const float *) ((const char *) residual->data + c*sizeof(float) + (s*n_tok + t)*res_t);
                     }
                     float * y = (float *) ((char *) dst->data + c*sizeof(float) + (s*n_tok + t)*dst_t);
-                    *y = scale*(*(const float *) (cur_s0 + c*sizeof(float) + t*cur_t) + sum);
+                    *y = res + scale*(*(const float *) (cur_s0 + c*sizeof(float) + t*cur_t) + sum);
                 }
             }
 
             for (int64_t t = n_col; t < n_tok; ++t) {
+                const int64_t dyn_tok = s*n_tok + t;
+
+                float tap[INKLING2_CONV_MAX_TAPS];
+                if constexpr (has_dynamic) {
+                    for (int64_t i0 = 0; i0 < nc; ++i0) {
+                        tap[i0] = *(const float *) ((const char *) dynamic->data +
+                                (nc - 1 - i0)*dynamic->nb[0] + head*dynamic->nb[1] + dyn_tok*dynamic->nb[2]);
+                    }
+                }
+
                 float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
                 for (int64_t i0 = 0; i0 < nc; ++i0) {
                     const float * x = (const float *) (cur_s0 + c0*sizeof(float) + (t - n_col + i0)*cur_t);
                     for (int64_t j = 0; j < n8; ++j) {
-                        acc[j] += x[j]*wtap[i0][j];
+                        float wv = wtap[i0][j];
+                        if constexpr (has_dynamic) {
+                            wv += tap[i0];
+                        }
+                        acc[j] += x[j]*wv;
                     }
                 }
                 const float * r = (const float *) (cur_s0 + c0*sizeof(float) + t*cur_t);
                 float * y = (float *) ((char *) dst->data + c0*sizeof(float) + (s*n_tok + t)*dst_t);
                 for (int64_t j = 0; j < n8; ++j) {
-                    y[j] = scale*(r[j] + acc[j]);
+                    float res = 0.0f;
+                    if constexpr (has_residual) {
+                        res = *(const float *) ((const char *) residual->data + (c0 + j)*sizeof(float) + (s*n_tok + t)*res_t);
+                    }
+                    y[j] = res + scale*(r[j] + acc[j]);
                 }
             }
 
@@ -446,6 +738,30 @@ static void inkling2_conv(const struct ggml_compute_params * params,
                     *(float *) ((char *) cell->data + (c*n_col + k)*cell->nb[0] + s*cel_s) = x;
                 }
             }
+        }
+    }
+}
+
+static void inkling2_conv(const struct ggml_compute_params * params,
+                          const struct ggml_tensor * past,
+                          const struct ggml_tensor * cur,
+                          const struct ggml_tensor * w,
+                          const struct ggml_tensor * cell,
+                          const struct ggml_tensor * dynamic,
+                          const struct ggml_tensor * residual,
+                          float scale,
+                          struct ggml_tensor * dst) {
+    if (dynamic) {
+        if (residual) {
+            inkling2_conv_impl<true, true>(params, past, cur, w, cell, dynamic, residual, scale, dst);
+        } else {
+            inkling2_conv_impl<true, false>(params, past, cur, w, cell, dynamic, nullptr, scale, dst);
+        }
+    } else {
+        if (residual) {
+            inkling2_conv_impl<false, true>(params, past, cur, w, cell, nullptr, residual, scale, dst);
+        } else {
+            inkling2_conv_impl<false, false>(params, past, cur, w, cell, nullptr, nullptr, scale, dst);
         }
     }
 }
@@ -975,14 +1291,22 @@ extern "C" int ggml_cpu_try_fuse_inkling2(const struct ggml_cgraph * cgraph, int
         return 7;
     }
 
-    if (node->op == GGML_OP_CONCAT && inkling2_match_conv(cgraph, node_n)) {
-        const struct ggml_tensor * concat = cgraph->nodes[node_n + 0];
-        const struct ggml_tensor * store  = cgraph->nodes[node_n + 1];
-        const struct ggml_tensor * conv   = cgraph->nodes[node_n + 2];
-        struct ggml_tensor * dst = cgraph->nodes[node_n + 5];
-        inkling2_conv(params, concat->src[0], concat->src[1], conv->src[1], store->src[1],
-                ggml_get_op_params_f32(dst, 0), dst);
-        return 5;
+    if (node->op == GGML_OP_CONCAT) {
+        const struct ggml_tensor * dynamic  = nullptr;
+        const struct ggml_tensor * residual = nullptr;
+        int n_nodes = 0;
+
+        if (inkling2_match_conv(cgraph, node_n, residual, n_nodes) ||
+            inkling2_match_conv_dynamic(cgraph, node_n, dynamic, residual, n_nodes)) {
+            const struct ggml_tensor * concat = cgraph->nodes[node_n + 0];
+            const struct ggml_tensor * store  = cgraph->nodes[node_n + 1];
+            const struct ggml_tensor * conv   = cgraph->nodes[node_n + 2];
+            const struct ggml_tensor * scale  = residual ? cgraph->nodes[node_n + n_nodes - 1] : cgraph->nodes[node_n + n_nodes];
+            struct ggml_tensor * dst = cgraph->nodes[node_n + n_nodes];
+            inkling2_conv(params, concat->src[0], concat->src[1], conv->src[1], store->src[1],
+                    dynamic, residual, ggml_get_op_params_f32(scale, 0), dst);
+            return n_nodes;
+        }
     }
 
     if (node->op == GGML_OP_UNARY && inkling2_match_ctrl_tail(cgraph, node_n)) {

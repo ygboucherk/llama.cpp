@@ -266,14 +266,18 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 }
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
-ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
+ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl, ggml_tensor * cur_norm) {
     // split the down projection instead of concatenating the two normalized inputs
     const int64_t n_embd = cur->ne[0];
     ggml_tensor * down_cur = ggml_view_2d(ctx0, loop.ctrl_down[ctrl], n_embd, loop.ctrl_down[ctrl]->ne[1], loop.ctrl_down[ctrl]->nb[1], 0);
     ggml_tensor * down_msg = ggml_view_2d(ctx0, loop.ctrl_down[ctrl], n_embd, loop.ctrl_down[ctrl]->ne[1], loop.ctrl_down[ctrl]->nb[1], n_embd*ggml_element_size(loop.ctrl_down[ctrl]));
 
+    if (cur_norm == nullptr) {
+        cur_norm = ggml_rms_norm(ctx0, cur, 1e-6f);
+    }
+
     ggml_tensor * gate = ggml_add(ctx0,
-            build_lora_mm(down_cur, ggml_rms_norm(ctx0, cur,     1e-6f)),
+            build_lora_mm(down_cur, cur_norm),
             build_lora_mm(down_msg, ggml_rms_norm(ctx0, message, 1e-6f)));
 
     // both projections first, so that the elementwise tail is one run of nodes that backends can fuse
@@ -352,9 +356,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
 
     if (messages) {
-        // the messages make the Q, K and V inputs of a SWA layer differ
+        // the messages make the Q, K and V inputs of a SWA layer differ; their input is the same, normalize it once
+        ggml_tensor * cur_norm = is_swa ? ggml_rms_norm(ctx0, inputs[0], 1e-6f) : nullptr;
         for (int j = 0; j < 3; ++j) {
-            inputs[j] = control(inputs[j], message[LOOP_CTRL_Q + j], *loop, LOOP_CTRL_Q + j);
+            inputs[j] = control(inputs[j], message[LOOP_CTRL_Q + j], *loop, LOOP_CTRL_Q + j, cur_norm);
         }
     }
 

@@ -241,7 +241,7 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
         const int d_off = seff * TILED_MICRO + ar;
         __m512 result;
         if constexpr (FPSCALE) {
-            result = _mm512_mul_ps(s1_f[t], _mm512_set1_ps(src0.d[d_off]));
+            result = s1_f[t];
         } else {
             __m512 f1 = _mm512_cvtepi32_ps(s1_acc[t]);
             result = _mm512_mul_ps(f1, _mm512_set1_ps(src0.d[d_off]));
@@ -251,7 +251,11 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
             }
         }
         float * p = &buf[(i0 + t) * buf_stride + j0];
-        _mm512_store_ps(p, _mm512_add_ps(_mm512_load_ps(p), _mm512_mul_ps(result, d1_vec)));
+        if constexpr (FPSCALE) {
+            _mm512_store_ps(p, _mm512_add_ps(_mm512_load_ps(p), result));
+        } else {
+            _mm512_store_ps(p, _mm512_add_ps(_mm512_load_ps(p), _mm512_mul_ps(result, d1_vec)));
+        }
     }
 }
 
@@ -498,7 +502,7 @@ static void tiled_run_micro_vnni256_8x8(const tiled_tile_src0 & src0, const tile
         const int d_off = seff * TILED_MICRO + ar;
         __m256 result;
         if constexpr (FPSCALE) {
-            result = _mm256_mul_ps(s1_f[t], _mm256_set1_ps(src0.d[d_off]));
+            result = s1_f[t];
         } else {
             __m256 f1 = _mm256_cvtepi32_ps(s1_acc[t]);
             result = _mm256_mul_ps(f1, _mm256_set1_ps(src0.d[d_off]));
@@ -508,7 +512,11 @@ static void tiled_run_micro_vnni256_8x8(const tiled_tile_src0 & src0, const tile
             }
         }
         float * p = &buf[(i0 + t) * buf_stride + jc];
-        _mm256_storeu_ps(p, _mm256_add_ps(_mm256_loadu_ps(p), _mm256_mul_ps(result, d1_vec)));
+        if constexpr (FPSCALE) {
+            _mm256_storeu_ps(p, _mm256_add_ps(_mm256_loadu_ps(p), result));
+        } else {
+            _mm256_storeu_ps(p, _mm256_add_ps(_mm256_loadu_ps(p), _mm256_mul_ps(result, d1_vec)));
+        }
     }
 }
 
@@ -735,7 +743,7 @@ static void tiled_run_microtile_avx2(const tiled_tile_src0 & src0, const tiled_t
             if constexpr (FPSCALE) {
                 // fp-scale path: s1f already carries the per-subblock fp scales, no dmin
                 for (int t = 0; t < GROUP; t++) {
-                    buf[ar * buf_stride + j0 + g + t] += d0 * s1f[t];
+                    buf[ar * buf_stride + j0 + g + t] += s1f[t];
                 }
                 continue;
             }

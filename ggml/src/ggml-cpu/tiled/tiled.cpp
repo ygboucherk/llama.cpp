@@ -144,7 +144,7 @@ int ggml_tiled_cpu_n_physical(void) {
 #endif
 }
 
-// weighted row split is the default; set GGML_TILED_MMID_WEIGHTED=0 for equal windows.
+// equal windows with the dynamic queue are the default; set GGML_TILED_MMID_WEIGHTED=1 for fixed ranges.
 // GGML_TILED_MMID_GROUP also selects the equal-window path.
 static bool tiled_mmid_weighted_enabled(void) {
     static const bool enabled = []() {
@@ -152,7 +152,7 @@ static bool tiled_mmid_weighted_enabled(void) {
             return false;
         }
         const char * env = getenv("GGML_TILED_MMID_WEIGHTED");
-        return env == NULL || atoi(env) != 0;
+        return env != NULL && atoi(env) != 0;
     }();
     return enabled;
 }
@@ -1176,9 +1176,66 @@ static int tiled_mmid_group(int64_t ne01, int nth) {
 
 // like tiled_store_window, but the dst columns are not contiguous: col_ptrs[j] points at the
 // start of dst column j, whose rows are contiguous (dim 0, nb0 == 4 bytes).
+#if defined(__AVX2__)
+static inline void tiled_transpose8_ps(const float * src, int src_stride, float * const * dst) {
+    const __m256 r0 = _mm256_loadu_ps(src + 0*src_stride);
+    const __m256 r1 = _mm256_loadu_ps(src + 1*src_stride);
+    const __m256 r2 = _mm256_loadu_ps(src + 2*src_stride);
+    const __m256 r3 = _mm256_loadu_ps(src + 3*src_stride);
+    const __m256 r4 = _mm256_loadu_ps(src + 4*src_stride);
+    const __m256 r5 = _mm256_loadu_ps(src + 5*src_stride);
+    const __m256 r6 = _mm256_loadu_ps(src + 6*src_stride);
+    const __m256 r7 = _mm256_loadu_ps(src + 7*src_stride);
+
+    const __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+    const __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+    const __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+    const __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+    const __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+    const __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+    const __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+    const __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+
+    const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+    _mm256_storeu_ps(dst[0], _mm256_permute2f128_ps(s0, s4, 0x20));
+    _mm256_storeu_ps(dst[1], _mm256_permute2f128_ps(s1, s5, 0x20));
+    _mm256_storeu_ps(dst[2], _mm256_permute2f128_ps(s2, s6, 0x20));
+    _mm256_storeu_ps(dst[3], _mm256_permute2f128_ps(s3, s7, 0x20));
+    _mm256_storeu_ps(dst[4], _mm256_permute2f128_ps(s0, s4, 0x31));
+    _mm256_storeu_ps(dst[5], _mm256_permute2f128_ps(s1, s5, 0x31));
+    _mm256_storeu_ps(dst[6], _mm256_permute2f128_ps(s2, s6, 0x31));
+    _mm256_storeu_ps(dst[7], _mm256_permute2f128_ps(s3, s7, 0x31));
+}
+#endif
+
 static void tiled_store_window_scatter(const float * buf, int n_src0, int n_src1, int buf_stride,
                                        float * const * col_ptrs) {
     int ri = 0;
+#if defined(__AVX2__)
+    for (; ri + 8 <= n_src0; ri += 8) {
+        int rj = 0;
+        for (; rj + 8 <= n_src1; rj += 8) {
+            float * dst8[8];
+            for (int k = 0; k < 8; k++) {
+                dst8[k] = col_ptrs[rj + k] + ri;
+            }
+            tiled_transpose8_ps(&buf[ri * buf_stride + rj], buf_stride, dst8);
+        }
+        for (; rj < n_src1; rj++) {
+            for (int t = 0; t < 8; t++) {
+                col_ptrs[rj][ri + t] = buf[(ri + t) * buf_stride + rj];
+            }
+        }
+    }
+#endif
     for (; ri + 16 <= n_src0; ri += 16) {
         int rj = 0;
         for (; rj + 8 <= n_src1; rj += 8) {
