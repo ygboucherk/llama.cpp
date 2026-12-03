@@ -7,6 +7,7 @@
 
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
+#include "ops.h"
 #include "vec.h"
 
 #include <limits.h>
@@ -1241,6 +1242,83 @@ static void inkling2_ctrl_tail(const struct ggml_compute_params * params,
     }
 }
 
+// the per-expert scale after the expert GEMM, from build_lora_mm_id's w_s tail:
+// MUL_MAT_ID RESHAPE(w_s [n_as]) REPEAT GET_ROWS(ids) MUL. The scale is a per-expert scalar,
+// so the fused impl folds it into the GEMM writeback and the unscaled expert output is never
+// written.
+static bool inkling2_match_mmid_scale(const struct ggml_cgraph * cgraph, int i, int & n_nodes,
+                                      const struct ggml_tensor * & mm,
+                                      const struct ggml_tensor * & w_s,
+                                      struct ggml_tensor * & dst) {
+    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const struct ggml_tensor * mm_node = cgraph->nodes[i];
+    if (i + 4 >= cgraph->n_nodes) {
+        return false;
+    }
+
+    const struct ggml_tensor * n1 = cgraph->nodes[i + 1]; // RESHAPE(w_s)
+    const struct ggml_tensor * n2 = cgraph->nodes[i + 2]; // REPEAT
+    const struct ggml_tensor * n3 = cgraph->nodes[i + 3]; // GET_ROWS
+    struct ggml_tensor * n4 = cgraph->nodes[i + 4]; // MUL
+    if (n1->op != GGML_OP_RESHAPE || n2->op != GGML_OP_REPEAT ||
+        n3->op != GGML_OP_GET_ROWS || n4->op != GGML_OP_MUL) {
+        return false;
+    }
+    if (n2->src[0] != n1 || n3->src[0] != n2 || n3->src[1] != mm_node->src[2]) {
+        return false;
+    }
+    if (n4->src[0] != mm_node && n4->src[1] != mm_node) {
+        return false;
+    }
+    const struct ggml_tensor * other = n4->src[0] == mm_node ? n4->src[1] : n4->src[0];
+    if (other != n3) {
+        return false;
+    }
+
+    const struct ggml_tensor * w_s_raw = n1->src[0];
+    const int64_t n_as = mm_node->src[0]->ne[2];
+    if (w_s_raw->type != GGML_TYPE_F32 || !ggml_is_contiguous(w_s_raw) ||
+        w_s_raw->ne[0] != n_as || w_s_raw->ne[1] != 1 || w_s_raw->ne[2] != 1 || w_s_raw->ne[3] != 1 ||
+        w_s_raw->data == nullptr) {
+        return false;
+    }
+
+    dst = n4;
+    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+        dst->ne[0] != mm_node->ne[0] || dst->ne[1] != mm_node->ne[1] ||
+        dst->ne[2] != mm_node->ne[2] || dst->ne[3] != 1) {
+        return false;
+    }
+
+    // the fused GEMM writes dst while reading the routed activations; reject aliasing
+    if (inkling2_overlap(dst, mm_node->src[1])) {
+        return false;
+    }
+
+    const enum ggml_op ops[5] = { GGML_OP_MUL_MAT_ID, GGML_OP_RESHAPE, GGML_OP_REPEAT, GGML_OP_GET_ROWS, GGML_OP_MUL };
+    const int idxs[5] = { i, i + 1, i + 2, i + 3, i + 4 };
+    int out = i + 4;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 5, ops, &out, 1)) {
+        return false;
+    }
+    GGML_ASSERT(out == i + 4);
+
+    n_nodes = out - i;
+    mm = mm_node;
+    w_s = w_s_raw;
+    return true;
+}
+
+static void inkling2_mmid_scale(const struct ggml_compute_params * params,
+                                const struct ggml_tensor * mm,
+                                const struct ggml_tensor * w_s,
+                                struct ggml_tensor * dst) {
+    // per-expert scale folded into the GEMM writeback
+    ggml_compute_forward_mul_mat_id_scaled(params, mm, dst, (const float *) w_s->data);
+}
+
 extern "C" int ggml_cpu_try_fuse_inkling2(const struct ggml_cgraph * cgraph, int node_n,
                                           const struct ggml_compute_params * params) {
     static const bool enabled = []() {
@@ -1252,6 +1330,23 @@ extern "C" int ggml_cpu_try_fuse_inkling2(const struct ggml_cgraph * cgraph, int
     }
 
     const struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        static const bool mmid_scale_enabled = []() {
+            const char * env = getenv("GGML_CPU_MMID_SCALE_FUSION");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (mmid_scale_enabled) {
+            int n_nodes = 0;
+            const struct ggml_tensor * mm;
+            const struct ggml_tensor * w_s;
+            struct ggml_tensor * dst;
+            if (inkling2_match_mmid_scale(cgraph, node_n, n_nodes, mm, w_s, dst)) {
+                inkling2_mmid_scale(params, mm, w_s, dst);
+                return n_nodes;
+            }
+        }
+    }
 
     if (node->op == GGML_OP_MUL || node->op == GGML_OP_ADD) {
         int n_nodes = 0;

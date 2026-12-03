@@ -25,6 +25,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <time.h>
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1566,7 +1567,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk_2x4(
     const struct mmid_row_mapping * matrix_rows,
     const size_t row_size,
     const bool src1_cont,
-    const void * wdata);
+    const void * wdata,
+    const float escale);
 #endif
 
 static void ggml_compute_forward_mul_mat_id_one_chunk(
@@ -1583,7 +1585,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const struct mmid_row_mapping * matrix_rows,
     const size_t row_size,
     const bool src1_cont,
-    const void * wdata) {
+    const void * wdata,
+    const float escale) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -1597,7 +1600,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     if (gemm_2x4) {
         ggml_compute_forward_mul_mat_id_one_chunk_2x4(
             dst, src0, src1, ids, cur_a, ir0_start, ir0_end, ir1_start, ir1_end,
-            src0_cur, matrix_rows, row_size, src1_cont, wdata);
+            src0_cur, matrix_rows, row_size, src1_cont, wdata,
+            escale);
         return;
     }
 #endif
@@ -1639,6 +1643,12 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                     vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                 }
 
+                if (escale != 1.0f) {
+                    for (int64_t i = 0; i < blck_0; ++i) {
+                        tmp[i] *= escale;
+                    }
+                }
+
                 memcpy(&dst_col[iir0], tmp, (MIN(iir0 + blck_0, ir0_end) - iir0)*sizeof(float));
             }
         }
@@ -1660,7 +1670,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk_2x4(
     const struct mmid_row_mapping * matrix_rows,
     const size_t row_size,
     const bool src1_cont,
-    const void * wdata) {
+    const void * wdata,
+    const float escale) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -1712,6 +1723,13 @@ static void ggml_compute_forward_mul_mat_id_one_chunk_2x4(
                             for (int64_t i = 0; i < n0; ++i) {
                                 vec_dot(ne00, &dst_col[j][ir0 + i], 0,
                                         src0_cur + (ir0 + i)*nb01, 0, src1_col[j], 0, 1);
+                            }
+                        }
+                    }
+                    if (escale != 1.0f) {
+                        for (int j = 0; j < n1; ++j) {
+                            for (int64_t i = 0; i < n0; ++i) {
+                                dst_col[j][ir0 + i] *= escale;
                             }
                         }
                     }
@@ -1780,19 +1798,18 @@ static void quantize_row_q8_K_rms(const float * x, block_q8_K * y, int64_t k, fl
     }
 }
 
-static void ggml_compute_forward_mul_mat_id(
+static void ggml_compute_forward_mul_mat_id_impl(
         const struct ggml_compute_params * params,
-              struct ggml_tensor * dst) {
-
-    const struct ggml_tensor * src0 = dst->src[0];
-    const struct ggml_tensor * src1 = dst->src[1];
-    const struct ggml_tensor * ids = dst->src[2];
+              struct ggml_tensor *         dst,
+        const struct ggml_tensor *         src0,
+        const struct ggml_tensor *         src1,
+        const struct ggml_tensor *         ids,
+        const float *                      scale) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const int ith = params->ith;
     const int nth = params->nth;
-
     // refresh placement, the tiled MMID path sizes its windows from it
     if (params->threadpool != NULL) {
         const int cpu       = ggml_get_current_cpu();
@@ -1948,8 +1965,10 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
+        const float escale = scale ? scale[cur_a] : 1.0f;
+
         // tiled takes over if profitable for this expert (see tiled.h)
-        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), (int *)(atomic_current_chunk + cur_a), tiled_scratch)) {
+        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, src0, src1, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), (int *)(atomic_current_chunk + cur_a), tiled_scratch, escale)) {
             continue;
         }
 
@@ -1996,7 +2015,8 @@ static void ggml_compute_forward_mul_mat_id(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
+                src0_cur, matrix_rows, row_size, src1_cont, wdata,
+                escale
             );
 
             if (nth >= nchunk0 * nchunk1) {
@@ -2006,6 +2026,20 @@ static void ggml_compute_forward_mul_mat_id(
             current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
         }
     }
+}
+
+static void ggml_compute_forward_mul_mat_id(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    ggml_compute_forward_mul_mat_id_impl(params, dst, dst->src[0], dst->src[1], dst->src[2], NULL);
+}
+
+void ggml_compute_forward_mul_mat_id_scaled(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor *         mm,
+              struct ggml_tensor *         dst,
+        const float *                      scale) {
+    ggml_compute_forward_mul_mat_id_impl(params, dst, mm->src[0], mm->src[1], mm->src[2], scale);
 }
 
 /////////////////////////////////

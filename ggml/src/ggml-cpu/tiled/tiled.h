@@ -31,11 +31,14 @@ bool ggml_compute_forward_mul_mat_tiled(const struct ggml_compute_params * param
 // per-thread tiled_ws region reserved in wdata, n_tasks of ggml_tiled_ws_size() bytes
 bool ggml_compute_forward_mul_mat_id_tiled(const struct ggml_compute_params * params,
                                            struct ggml_tensor *               dst,
+                                           const struct ggml_tensor *         src0,
+                                           const struct ggml_tensor *         src1,
                                            int64_t                            cur_a,
                                            int64_t                            cne1,
                                            const int32_t *                    expert_rows,
                                            int *                              chunk_ctr,
-                                           char *                             scratch);
+                                           char *                             scratch,
+                                           float                              escale);
 
 #ifdef __cplusplus
 }
