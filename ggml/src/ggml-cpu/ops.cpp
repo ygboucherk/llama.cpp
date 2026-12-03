@@ -9532,9 +9532,6 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             }
         }
 
-        memset(K_f32, 0, DK * KV_TILE_SZ * sizeof(float));
-        memset(V32,   0, KV_TILE_SZ * DV * sizeof(float));
-
         for (int64_t ic = 0; ic < n_kv_cols; ic += KV_TILE_SZ) {
             const int kv_tile = (int)std::min((int64_t)KV_TILE_SZ, n_kv_cols - ic);
 
@@ -9607,6 +9604,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     }
                 }
             }
+            if (kv_tile < KV_TILE_SZ) {
+                for (int64_t dk = 0; dk < DK; ++dk) {
+                    memset(K_f32 + dk*KV_TILE_SZ + kv_tile, 0, (KV_TILE_SZ - kv_tile)*sizeof(float));
+                }
+            }
             memset(KQ, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
             simd_gemm(KQ, (const float *)Q_q, K_f32, Q_TILE_SZ, DK, KV_TILE_SZ);
             ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, scale);
@@ -9665,6 +9667,9 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 } else {
                     memcpy(V32 + tk * DV, v_data, DV * sizeof(float));
                 }
+            }
+            if (kv_tile < KV_TILE_SZ) {
+                memset(V32 + kv_tile*DV, 0, (KV_TILE_SZ - kv_tile)*DV*sizeof(float));
             }
             for (int tq = 0; tq < Q_TILE_SZ; tq++) {
                 if (skip[tq]) {

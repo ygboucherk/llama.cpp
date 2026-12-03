@@ -45,6 +45,10 @@ struct tiled_tile_src1 {
     alignas(64) int8_t  q[TILED_TILE_ROWS * TILED_TILE_K];
     // per-16 code sums from q8_k (int16), widened to int32 so the kernels load them directly, no per-use cvt
     alignas(64) int32_t bsums[(TILED_TILE_K / 16) * TILED_TILE_ROWS];
+    // BIAS * sum of the per-16 code sums of each scale group, precomputed once per band by
+    // tiled_repack_src1_bias(). The standard single-slab path loads it instead of rebuilding it
+    // in every microtile.
+    alignas(64) int32_t bias[(TILED_TILE_K / 16) * TILED_TILE_ROWS];
     // f32 (not f16): q8_k stores fp16, the unpack converts once
     float       d[TILED_TILE_ROWS];
     // per-32 code scale for q8_0 activations (one d per 32 elements). Only the FPSCALE
@@ -183,6 +187,10 @@ void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & s
 // Optional repack, if profitable for the kernel.
 // Repacks one 16-row band of src1 codes, called by driver as we reach each 16-row band in outer loop
 void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias);
+
+// repack src1 and precompute the BIAS correction for the standard single-slab path
+void tiled_repack_src1_bias(tiled_tile_src1 * src1, int row0, int num_k, bool actbias,
+                            int subblk, int bias_val, bool fpscale);
 
 // Optional repack, if profitable for the kernel
 // Repack the entire src0 panel in place, called by the driver immediately after dequant

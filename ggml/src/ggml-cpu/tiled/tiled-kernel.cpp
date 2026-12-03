@@ -163,15 +163,18 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
     const int32_t * bsums = src1.bsums; // int32 per-16 sums; NS > 1 combines NS lanes per subblock
     for (int s = 0; s < nb_eff; s++) {
       for (int h = 0; h < NH; h++) {
-        const int b0 = s * NS + h * (NS / NH);
-        __m512i bsums32 = _mm512_load_si512((const __m512i *) &bsums[(bs_off + b0) * bs_stride + j0]);
-        for (int u = 1; u < NS / NH; u++) {
-            bsums32 = _mm512_add_epi32(bsums32, _mm512_load_si512((const __m512i *) &bsums[(bs_off + b0 + u) * bs_stride + j0]));
-        }
-
         __m512i bias32 = _mm512_setzero_si512();
         if constexpr (BIAS != 0) {
-            bias32 = _mm512_mullo_epi32(bsums32, _mm512_set1_epi32(BIAS));
+            if constexpr (NK == 1 && !HAS_MIN) {
+                bias32 = _mm512_load_si512((const __m512i *) &src1.bias[(s*NH + h)*TILED_TILE_ROWS + j0]);
+            } else {
+                const int b0 = s * NS + h * (NS / NH);
+                __m512i bsums32 = _mm512_load_si512((const __m512i *) &bsums[(bs_off + b0) * bs_stride + j0]);
+                for (int u = 1; u < NS / NH; u++) {
+                    bsums32 = _mm512_add_epi32(bsums32, _mm512_load_si512((const __m512i *) &bsums[(bs_off + b0 + u) * bs_stride + j0]));
+                }
+                bias32 = _mm512_mullo_epi32(bsums32, _mm512_set1_epi32(BIAS));
+            }
         }
 
         __m512i acc16[NUM_ROWS];
@@ -427,15 +430,18 @@ static void tiled_run_micro_vnni256_8x8(const tiled_tile_src0 & src0, const tile
     const int32_t * bsums = src1.bsums;
     for (int s = 0; s < nb_eff; s++) {
       for (int h = 0; h < NH; h++) {
-        const int b0 = s * NS + h * (NS / NH);
-        __m256i bsums32 = _mm256_loadu_si256((const __m256i *) &bsums[(bs_off + b0) * bs_stride + jc]);
-        for (int u = 1; u < NS / NH; u++) {
-            bsums32 = _mm256_add_epi32(bsums32, _mm256_loadu_si256((const __m256i *) &bsums[(bs_off + b0 + u) * bs_stride + jc]));
-        }
-
         __m256i bias32 = _mm256_setzero_si256();
         if constexpr (BIAS != 0) {
-            bias32 = _mm256_mullo_epi32(bsums32, _mm256_set1_epi32(BIAS));
+            if constexpr (NK == 1 && !HAS_MIN) {
+                bias32 = _mm256_loadu_si256((const __m256i *) &src1.bias[(s*NH + h)*TILED_TILE_ROWS + jc]);
+            } else {
+                const int b0 = s * NS + h * (NS / NH);
+                __m256i bsums32 = _mm256_loadu_si256((const __m256i *) &bsums[(bs_off + b0) * bs_stride + jc]);
+                for (int u = 1; u < NS / NH; u++) {
+                    bsums32 = _mm256_add_epi32(bsums32, _mm256_loadu_si256((const __m256i *) &bsums[(bs_off + b0 + u) * bs_stride + jc]));
+                }
+                bias32 = _mm256_mullo_epi32(bsums32, _mm256_set1_epi32(BIAS));
+            }
         }
 
         __m256i acc16[NUM_ROWS];
@@ -1198,6 +1204,34 @@ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
     GGML_UNUSED(src1); GGML_UNUSED(row0); GGML_UNUSED(num_k); GGML_UNUSED(bias);
 }
 #endif
+
+void tiled_repack_src1_bias(tiled_tile_src1 * src1, int row0, int num_k, bool actbias,
+                            int subblk, int bias_val, bool fpscale) {
+    tiled_repack_src1(src1, row0, num_k, actbias);
+
+    // the narrow path keeps several slabs in one row, its bsums layout is not the standard one
+    if (num_k != 1 || bias_val == 0 || subblk <= 0) {
+        return;
+    }
+
+    const int ns = subblk / 16;
+    const int nh = fpscale && subblk >= 32 ? subblk / 32 : 1;
+    const int nb = TILED_TILE_K / subblk;
+    const int ns_h = ns / nh;
+
+    for (int s = 0; s < nb; ++s) {
+        for (int h = 0; h < nh; ++h) {
+            const int g = s * nh + h;
+            for (int r = 0; r < TILED_MICRO; ++r) {
+                int32_t sum = 0;
+                for (int u = 0; u < ns_h; ++u) {
+                    sum += src1->bsums[(s * ns + h * ns_h + u) * TILED_TILE_ROWS + row0 + r];
+                }
+                src1->bias[g * TILED_TILE_ROWS + row0 + r] = bias_val * sum;
+            }
+        }
+    }
+}
 
 #if defined(__AVX2__)
 // sum 32 unsigned bytes to int32 (via maddubs -> int16 pairs -> hsum)

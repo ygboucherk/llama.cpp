@@ -578,19 +578,32 @@ void ggml_vec_situ_f32(const int n, float * y, const float * gate, const float *
     }
 #elif defined(__AVX2__) && defined(__FMA__)
     if (lb > 0.0f) {
-        const __m256 vbeta  = _mm256_set1_ps(beta);
-        const __m256 vibeta = _mm256_set1_ps(inv_beta);
-        const __m256 vlb    = _mm256_set1_ps(lb);
-        const __m256 vilb   = _mm256_set1_ps(inv_lb);
-        const __m256 one    = _mm256_set1_ps(1.0f);
+        const __m256 vbeta_lb = _mm256_set1_ps(beta*lb);
+        const __m256 vibeta   = _mm256_set1_ps(2.0f*inv_beta);
+        const __m256 vilb     = _mm256_set1_ps(2.0f*inv_lb);
+        const __m256 one      = _mm256_set1_ps(1.0f);
+        const __m256 zero     = _mm256_setzero_ps();
+        const __m256 lim      = _mm256_set1_ps(15.0f);
+        const __m256 nlim     = _mm256_set1_ps(-30.0f);
         for (; i + 7 < n; i += 8) {
             const __m256 g = _mm256_loadu_ps(gate + i);
             const __m256 u = _mm256_loadu_ps(up + i);
-            // beta*tanh(g/beta)*sigmoid(g)
-            const __m256 sig = _mm256_div_ps(one, _mm256_add_ps(one, ggml_v_expf(_mm256_sub_ps(_mm256_setzero_ps(), g))));
-            const __m256 act = _mm256_mul_ps(_mm256_mul_ps(vbeta, ggml_v_tanh_f32(_mm256_mul_ps(g, vibeta))), sig);
-            const __m256 act_up = _mm256_mul_ps(vlb, ggml_v_tanh_f32(_mm256_mul_ps(u, vilb)));
-            _mm256_storeu_ps(y + i, _mm256_mul_ps(act, act_up));
+
+            // clamp before the exponentials: tanh and sigmoid saturate well below this
+            const __m256 gc = _mm256_max_ps(_mm256_min_ps(g, lim), nlim);
+            const __m256 uc = _mm256_max_ps(_mm256_min_ps(_mm256_mul_ps(u, vilb), lim), nlim);
+
+            const __m256 e1 = ggml_v_expf(_mm256_sub_ps(zero, gc));
+            const __m256 e2 = ggml_v_expf(_mm256_mul_ps(gc, vibeta));
+            const __m256 e3 = ggml_v_expf(uc);
+
+            // beta*lb * tanh(g/beta) * sigmoid(g) * tanh(u/lb), one division for the whole product
+            const __m256 num = _mm256_mul_ps(vbeta_lb,
+                    _mm256_mul_ps(_mm256_sub_ps(e2, one), _mm256_sub_ps(e3, one)));
+            const __m256 den = _mm256_mul_ps(
+                    _mm256_mul_ps(_mm256_add_ps(e2, one), _mm256_add_ps(one, e1)),
+                    _mm256_add_ps(e3, one));
+            _mm256_storeu_ps(y + i, _mm256_div_ps(num, den));
         }
     }
 #endif

@@ -1730,6 +1730,56 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
     return ptr;
 }
 
+static bool ggml_cpu_rms_q8k_enabled(void);
+
+static inline int ggml_cpu_nearest_int(float fval) {
+    float val = fval + 12582912.f;
+    int i;
+    memcpy(&i, &val, sizeof(int));
+    return (i & 0x007fffff) - 0x00400000;
+}
+
+// rms_norm + q8_K in one pass: the MoE input is never written as F32
+static void quantize_row_q8_K_rms(const float * x, block_q8_K * y, int64_t k, float eps) {
+    const ggml_float sum = ggml_vec_sum_sq_f32(k, x);
+    const float scale = 1.0f/sqrtf((float) (sum/k) + eps);
+    const int64_t nb = k/QK_K;
+
+    for (int i = 0; i < nb; i++) {
+        float max  = 0.0f;
+        float amax = 0.0f;
+        for (int j = 0; j < QK_K; ++j) {
+            const float v  = x[j]*scale;
+            const float ax = fabsf(v);
+            if (ax > amax) {
+                amax = ax;
+                max  = v;
+            }
+        }
+        if (!amax) {
+            y[i].d = 0;
+            memset(y[i].qs, 0, QK_K);
+            x += QK_K;
+            continue;
+        }
+
+        const float iscale = -127.0f/max;
+        for (int j = 0; j < QK_K; ++j) {
+            const int v = ggml_cpu_nearest_int(iscale*scale*x[j]);
+            y[i].qs[j] = MIN(127, v);
+        }
+        for (int j = 0; j < QK_K/16; ++j) {
+            int sum16 = 0;
+            for (int ii = 0; ii < 16; ++ii) {
+                sum16 += y[i].qs[j*16 + ii];
+            }
+            y[i].bsums[j] = sum16;
+        }
+        y[i].d = 1/iscale;
+        x += QK_K;
+    }
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1771,6 +1821,18 @@ static void ggml_compute_forward_mul_mat_id(
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
 
+    // rms_norm followed by MUL_MAT_ID: the RMS output was skipped, fold the norm into the q8_K conversion
+    const struct ggml_tensor * src1_rms = NULL;
+    if (ggml_cpu_rms_q8k_enabled() &&
+        src1->op == GGML_OP_RESHAPE && src1->src[0] && src1->src[0]->op == GGML_OP_RMS_NORM &&
+        vec_dot_type == GGML_TYPE_Q8_K && ne10 % QK_K == 0 && src1->ne[1] == 1 && src1->ne[3] == 1) {
+        const struct ggml_tensor * rms = src1->src[0];
+        if (rms->src[0] && rms->src[0]->type == GGML_TYPE_F32 &&
+            rms->src[0]->ne[0] == ne10 && rms->src[0]->ne[1] == src1->ne[2]) {
+            src1_rms = rms;
+        }
+    }
+
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
     const int n_as  = ne02;       // n_expert
@@ -1807,6 +1869,21 @@ static void ggml_compute_forward_mul_mat_id(
         assert(params->wsize >= ne13*nbw3);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
+        if (src1_rms) {
+            float eps = 0.0f;
+            memcpy(&eps, src1_rms->op_params, sizeof(eps));
+
+            const int64_t n_rows = ne11*ne12*ne13;
+            for (int64_t row = ith; row < n_rows; row += nth) {
+                const int64_t i13 = row / (ne12*ne11);
+                const int64_t i12 = (row - i13*ne12*ne11) / ne11;
+                const int64_t i11 = row - i13*ne12*ne11 - i12*ne11;
+
+                const float * x = (const float *) ((const char *) src1_rms->src[0]->data + i12*src1_rms->src[0]->nb[1]);
+                block_q8_K * y = (block_q8_K *) (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1);
+                quantize_row_q8_K_rms(x, y, ne10, eps);
+            }
+        } else {
 #if 0
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = ith; i12 < ne12; i12 += nth) {
@@ -1831,6 +1908,7 @@ static void ggml_compute_forward_mul_mat_id(
             }
         }
 #endif
+        }
     }
 
     if (ith == 0) {
@@ -3258,6 +3336,15 @@ struct ggml_cplan ggml_graph_plan(
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
+static bool ggml_cpu_rms_q8k_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_CPU_RMS_Q8K");
+        enabled = env == NULL || atoi(env) != 0;
+    }
+    return enabled != 0;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -3315,6 +3402,26 @@ static int ggml_cpu_try_fuse_ops(
                 ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
                 return 1;
             }
+        }
+    }
+
+    if (node->op == GGML_OP_RMS_NORM && ggml_cpu_rms_q8k_enabled() &&
+        node_n + 2 < cgraph->n_nodes &&
+        cgraph->nodes[node_n + 1]->op == GGML_OP_RESHAPE &&
+        cgraph->nodes[node_n + 1]->src[0] == node &&
+        cgraph->nodes[node_n + 2]->op == GGML_OP_MUL_MAT_ID &&
+        cgraph->nodes[node_n + 2]->src[1] == cgraph->nodes[node_n + 1] &&
+        ggml_node_get_use_count(cgraph, node_n)     == 1 &&
+        ggml_node_get_use_count(cgraph, node_n + 1) == 1) {
+        const struct ggml_tensor * mm = cgraph->nodes[node_n + 2];
+        const enum ggml_type vec_dot_type = type_traits_cpu[mm->src[0]->type].vec_dot_type;
+        if (node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
+            vec_dot_type == GGML_TYPE_Q8_K && node->ne[0] % QK_K == 0 &&
+            mm->src[1]->ne[1] == 1 && mm->src[1]->ne[3] == 1 &&
+            node->src[0]->ne[0] == mm->src[1]->ne[0] &&
+            node->src[0]->ne[1] == mm->src[1]->ne[2]) {
+            // MUL_MAT_ID recomputes the norm while converting to q8_K
+            return 1;
         }
     }
 

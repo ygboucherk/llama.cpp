@@ -1339,7 +1339,7 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
                 tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kstart, num_k);
             }
             // repack the whole k_extent chunk in place: num_k slabs x 4 tiles, 16 rows, row stride num_k*256
-            tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS);
+            tiled_repack_src1_bias(&ws->src1, 0, num_k, ACTBIAS, SUBBLK, BIAS, FPSCALE);
             // weight groups (16 at a time): unpack the k_extent chunk of the group (the long per-row
             // read), then one standard MAC per slab accumulating into the same acc rows
             for (int64_t ir0 = r; ir0 < r_end; ir0 += TILED_MICRO) {
@@ -1378,7 +1378,7 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
             // 16x16 microtiles sweeping the window; repack each src1 band just-in-time
             // (j0-outer) so only the bands actually used are repacked and each is L1-hot
             for (int64_t ir1 = 0; ir1 < nrows; ir1 += TILED_MICRO) {
-                tiled_repack_src1(&ws->src1, (int) ir1, 1, ACTBIAS);
+                tiled_repack_src1_bias(&ws->src1, (int) ir1, 1, ACTBIAS, SUBBLK, BIAS, FPSCALE);
                 for (int64_t ir0 = r; ir0 < r_end; ir0 += TILED_MICRO) {
                     tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(ws->src0, ws->src1,
                         (int) (ir0 - r), (int) ir1, 1, 0,
@@ -1607,7 +1607,7 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
                         tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kstart, num_k);
                     }
                     // repack the whole k_extent chunk in place, if kernel wants to: num_k slabs x 4 tiles, 16 rows, row stride num_k*256
-                    tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS);
+                    tiled_repack_src1_bias(&ws->src1, 0, num_k, ACTBIAS, SUBBLK, BIAS, FPSCALE);
                     // weight groups: unpack the k_extent chunk of each 16-row group (the long per-row
                     // read), then one standard MAC per slab accumulating into the same acc rows
                     for (int64_t ir0 = iir0; ir0 < iir0_end; ir0 += MICRO) {
@@ -1637,7 +1637,7 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
 
                     // 16x16 microtiles sweeping the window; repack each src1 band before first use
                     for (int64_t ir1 = iir1; ir1 < iir1_end; ir1 += MICRO) {
-                        tiled_repack_src1(&ws->src1, (int) (ir1 - iir1), 1, ACTBIAS);
+                        tiled_repack_src1_bias(&ws->src1, (int) (ir1 - iir1), 1, ACTBIAS, SUBBLK, BIAS, FPSCALE);
                         for (int64_t ir0 = iir0; ir0 < iir0_end; ir0 += MICRO) {
                             tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS, FPSCALE>(ws->src0, ws->src1,
                                 (int) (ir0 - iir0), (int) (ir1 - iir1), 1, 0,
