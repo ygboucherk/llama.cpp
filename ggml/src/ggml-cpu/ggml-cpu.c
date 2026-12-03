@@ -1552,7 +1552,7 @@ struct mmid_row_mapping {
 };
 
 #if defined(__AVX2__)
-static void ggml_compute_forward_mul_mat_id_one_chunk_q2_0(
+static void ggml_compute_forward_mul_mat_id_one_chunk_2x4(
     struct ggml_tensor * dst,
     const struct ggml_tensor * src0,
     const struct ggml_tensor * src1,
@@ -1590,8 +1590,12 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const enum ggml_type type = src0->type;
 
 #if defined(__AVX2__)
-    if (type == GGML_TYPE_Q2_0 && ne00 % QK2_0 == 0 && ne00 <= 4096) {
-        ggml_compute_forward_mul_mat_id_one_chunk_q2_0(
+    // types with a 2x4 kernel and q8_0 activations; the others use the nrc=1 loop below
+    const bool gemm_2x4 = ne00 <= 4096 &&
+        ((type == GGML_TYPE_Q2_0  && ne00 % QK2_0  == 0) ||
+         (type == GGML_TYPE_NVFP4 && ne00 % QK_NVFP4 == 0));
+    if (gemm_2x4) {
+        ggml_compute_forward_mul_mat_id_one_chunk_2x4(
             dst, src0, src1, ids, cur_a, ir0_start, ir0_end, ir1_start, ir1_end,
             src0_cur, matrix_rows, row_size, src1_cont, wdata);
         return;
@@ -1642,7 +1646,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 }
 
 #if defined(__AVX2__)
-static void ggml_compute_forward_mul_mat_id_one_chunk_q2_0(
+static void ggml_compute_forward_mul_mat_id_one_chunk_2x4(
     struct ggml_tensor * dst,
     const struct ggml_tensor * src0,
     const struct ggml_tensor * src1,
@@ -1662,7 +1666,9 @@ static void ggml_compute_forward_mul_mat_id_one_chunk_q2_0(
 
     GGML_UNUSED(row_size);
 
-    const ggml_vec_dot_t vec_dot = type_traits_cpu[GGML_TYPE_Q2_0].vec_dot;
+    const enum ggml_type type = src0->type;
+
+    const ggml_vec_dot_t vec_dot = type_traits_cpu[type].vec_dot;
 
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
@@ -1696,7 +1702,11 @@ static void ggml_compute_forward_mul_mat_id_one_chunk_q2_0(
                     const int64_t n0 = MIN(2, ir0_end - ir0);
                     if (n1 == 4 && n0 == 2) {
                         float * d0[4] = { dst_col[0] + ir0, dst_col[1] + ir0, dst_col[2] + ir0, dst_col[3] + ir0 };
-                        ggml_gemm_q2_0_q8_0_2x4(ne00, src0_cur + ir0*nb01, nb01, src1_col, d0);
+                        if (type == GGML_TYPE_NVFP4) {
+                            ggml_gemm_nvfp4_q8_0_2x4(ne00, src0_cur + ir0*nb01, nb01, src1_col, d0);
+                        } else {
+                            ggml_gemm_q2_0_q8_0_2x4(ne00, src0_cur + ir0*nb01, nb01, src1_col, d0);
+                        }
                     } else {
                         for (int j = 0; j < n1; ++j) {
                             for (int64_t i = 0; i < n0; ++i) {

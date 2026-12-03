@@ -860,6 +860,86 @@ void ggml_gemm_q2_0_q8_0_2x4(int64_t ne00, const char * src0, size_t nb01,
 #endif
 }
 
+#if defined(__AVX2__)
+// 32 consecutive NVFP4 codes: the low nibbles of 16 bytes hold elements 0..7 and 8..15,
+// the high nibbles hold 16..23 and 24..31, so the two 128-bit halves interleave back
+static inline __m256i nvfp4_unpack_32_avx2(const __m128i bits, const __m128i values, const __m128i m4b) {
+    const __m128i lo = _mm_shuffle_epi8(values, _mm_and_si128(bits, m4b));
+    const __m128i hi = _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4b));
+    return MM256_SET_M128I(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi));
+}
+#endif
+
+// 2 weight rows x 4 activation rows, NVFP4 x Q8_0.
+// Same shape as the Q2_0 tile, so each weight row is unpacked once per 4 activation rows.
+// An NVFP4 block is 4 sub-blocks of 16 with their own UE4M3 scale, so the 32-wide dot keeps
+// sub-block 2h in lanes 0..3 and sub-block 2h+1 in lanes 4..7 of the int32 accumulator.
+void ggml_gemm_nvfp4_q8_0_2x4(int64_t ne00, const char * src0, size_t nb01,
+                              const char * const src1[4], float * const dst[4]) {
+#if defined(__AVX2__)
+    GGML_ASSERT(ne00 % QK_NVFP4 == 0);
+
+    const int nb = (int) (ne00 / QK_NVFP4);
+
+    const __m128i values128 = _mm_loadu_si128((const __m128i *) kvalues_fp4);
+    const __m128i m4b       = _mm_set1_epi8(0x0f);
+    const __m256i mone      = _mm256_set1_epi16(1);
+
+    __m256 acc[2][4];
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            acc[i][j] = _mm256_setzero_ps();
+        }
+    }
+
+    for (int b = 0; b < nb; ++b) {
+        const block_nvfp4 * x0 = (const block_nvfp4 *) (src0 + 0*nb01) + b;
+        const block_nvfp4 * x1 = (const block_nvfp4 *) (src0 + 1*nb01) + b;
+
+        // one q8_0 block per half, and the two sub-block scales of that half
+        for (int h = 0; h < 2; ++h) {
+            const int yb = 2*b + h;
+
+            const __m256i v0 = nvfp4_unpack_32_avx2(_mm_loadu_si128((const __m128i *) (x0->qs + 16*h)), values128, m4b);
+            const __m256i v1 = nvfp4_unpack_32_avx2(_mm_loadu_si128((const __m128i *) (x1->qs + 16*h)), values128, m4b);
+
+            const float sl0 = GGML_CPU_UE4M3_TO_FP32(x0->d[2*h + 0]);
+            const float sh0 = GGML_CPU_UE4M3_TO_FP32(x0->d[2*h + 1]);
+            const float sl1 = GGML_CPU_UE4M3_TO_FP32(x1->d[2*h + 0]);
+            const float sh1 = GGML_CPU_UE4M3_TO_FP32(x1->d[2*h + 1]);
+
+            for (int j = 0; j < 4; ++j) {
+                const block_q8_0 * y = (const block_q8_0 *) src1[j] + yb;
+                const __m256i yv = _mm256_loadu_si256((const __m256i *) y->qs);
+                const float   dy = GGML_CPU_FP16_TO_FP32(y->d);
+
+                const __m256 dv0 = _mm256_set_m128(_mm_set1_ps(dy*sh0), _mm_set1_ps(dy*sl0));
+                const __m256 dv1 = _mm256_set_m128(_mm_set1_ps(dy*sh1), _mm_set1_ps(dy*sl1));
+
+                const __m256 p0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(mone, mul_add_epi8(v0, yv)));
+                const __m256 p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(mone, mul_add_epi8(v1, yv)));
+#if defined(__FMA__)
+                acc[0][j] = _mm256_fmadd_ps(dv0, p0, acc[0][j]);
+                acc[1][j] = _mm256_fmadd_ps(dv1, p1, acc[1][j]);
+#else
+                acc[0][j] = _mm256_add_ps(acc[0][j], _mm256_mul_ps(dv0, p0));
+                acc[1][j] = _mm256_add_ps(acc[1][j], _mm256_mul_ps(dv1, p1));
+#endif
+            }
+        }
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            dst[j][i] = hsum_float_8(acc[i][j]);
+        }
+    }
+#else
+    GGML_UNUSED(ne00); GGML_UNUSED(src0); GGML_UNUSED(nb01);
+    GGML_UNUSED(src1); GGML_UNUSED(dst);
+#endif
+}
+
 void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
