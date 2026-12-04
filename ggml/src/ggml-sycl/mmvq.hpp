@@ -117,6 +117,35 @@ bool ggml_sycl_mul_mat_vec_q_glu_plain(
     int                stride_col_dst,       // floats between output columns in dst
     dpct::queue_ptr    stream);
 
+// Tiled variant: one launch per expert row tile, all K blocks of the weight row are
+// copied to local memory once and reused across every routed row.
+bool ggml_sycl_mul_mat_vec_q_ncols_tiled_id(
+    enum ggml_type     src0_type,
+    const void *       vx,
+    const void *       vy,
+    float *            dst,
+    int                ncols,
+    int                nrows,
+    int                ncols_dst,
+    int                stride_col_y,
+    int                stride_col_dst,
+    dpct::queue_ptr    stream);
+
+bool ggml_sycl_mul_mat_vec_q_ncols_supports_type(enum ggml_type src0_type);
+
+// Multi-column GEMV for one expert block, ncols_dst <= 8. Returns false for an unhandled type.
+bool ggml_sycl_mul_mat_vec_q_ncols_id(
+    enum ggml_type     src0_type,
+    const void *       vx,
+    const void *       vy,
+    float *            dst,
+    int                ncols,
+    int                nrows,
+    int                ncols_dst,
+    int                stride_col_y,
+    int                stride_col_dst,
+    dpct::queue_ptr    stream);
+
 bool ggml_sycl_mul_mat_vec_q_id_supports_type(enum ggml_type src0_type);
 bool ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(enum ggml_type src0_type);
 

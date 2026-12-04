@@ -71,6 +71,7 @@
 #include "ggml-sycl/getrows.hpp"
 #include "ggml-sycl/mem.hpp"
 #include "ggml-sycl/norm.hpp"
+#include "ggml-sycl/mmvq.hpp"
 #include "ggml-sycl/presets.hpp"
 #include "ggml-sycl/quantize.hpp"
 #include "ggml-sycl/repeat_back.hpp"
@@ -85,6 +86,7 @@
 #include "ggml-sycl/sycl_hw.hpp"
 #include "ggml-sycl/ssm_scan.hpp"
 #include "ggml-sycl/fill.hpp"
+#include "ggml-sycl/inkling2.hpp"
 #include "ggml-sycl/cumsum.hpp"
 #include "ggml-sycl/diag.hpp"
 #include "ggml-sycl/opt-step.hpp"
@@ -5562,7 +5564,7 @@ __dpct_inline__ static void k_copy_src1_to_contiguous(
     const int64_t i12 = iid1;
 
     const float * src1_row_original = (const float *)(src1_original + i11*nb11 + i12*nb12);
-    float * src1_row_contiguous = (float *)(src1_contiguous + src1_row*nb11);
+    float * src1_row_contiguous = (float *)(src1_contiguous + src1_row*(sizeof(float)*ne10));
 
 #pragma unroll
     for (int i = item_ct1.get_local_id(2); i < ne10;
@@ -5753,6 +5755,15 @@ static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) 
            src1->nb[1] == sizeof(float)*src1->ne[0] && dst->nb[1] == sizeof(float)*dst->ne[0];
 }
 
+static bool ggml_sycl_mmid_dp4a_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_SYCL_MMID_DP4A");
+        enabled = env != NULL && atoi(env) != 0;
+    }
+    return enabled != 0;
+}
+
 static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                                  ggml_tensor *dst) try {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
@@ -5941,6 +5952,19 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             });
         }
 
+        // non-XMX expert GEMM: the tiled MMVQ kernel keeps a weight row in local memory
+        // and sweeps all routed rows. GGML_SYCL_MMID_DP4A=1 opts in; the library GEMM
+        // is faster on ADL, see docs/development/inkling2-sycl.md.
+        const int src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
+        const size_t q8_row_bytes = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
+        const bool dp4a = ggml_sycl_mmid_dp4a_enabled() && n_valid_rows > 0 &&
+            ggml_sycl_mul_mat_vec_q_ncols_supports_type(src0->type);
+        ggml_sycl_pool_alloc<char> src1_q8(ctx.pool(), dp4a ? (size_t) n_routed_rows * q8_row_bytes : 0);
+        if (dp4a) {
+            quantize_row_q8_1_sycl<quantize_q8_1>((const float *) src1_contiguous.get(), src1_q8.get(),
+                (int) ne10, (int) n_routed_rows, src1_padded_cols, stream);
+        }
+
         bool grouped = false;
         if (ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && nb11 == sizeof(float)*ne10 && nb1 == sizeof(float)*ne0) {
@@ -5970,20 +5994,32 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
 
             src0_row.data = src0_original + i02*nb02;
 
-            GGML_ASSERT(nb11 == sizeof(float)*ne10);
             GGML_ASSERT(nb1 == sizeof(float)*ne0);
-            src1_row.data = src1_contiguous.get() + expert_row_offset*nb11;
+            const size_t nb11_cont = sizeof(float)*ne10;
+            src1_row.data = src1_contiguous.get() + expert_row_offset*nb11_cont;
             src1_row.ne[1] = num_src1_rows;
 
-            src1_row.nb[1] = nb11;
-            src1_row.nb[2] = num_src1_rows*nb11;
-            src1_row.nb[3] = num_src1_rows*nb11;
+            src1_row.nb[1] = nb11_cont;
+            src1_row.nb[2] = num_src1_rows*nb11_cont;
+            src1_row.nb[3] = num_src1_rows*nb11_cont;
 
             dst_row.data = dst_contiguous.get() + expert_row_offset*nb1;
             dst_row.ne[1] = num_src1_rows;
             dst_row.nb[1] = nb1;
             dst_row.nb[2] = num_src1_rows*nb1;
             dst_row.nb[3] = num_src1_rows*nb1;
+
+            if (dp4a) {
+                const int stride_col_y = src1_padded_cols / QK8_1;
+                const int stride_col_dst = (int) ne0;
+                const char * vy_e = src1_q8.get() + expert_row_offset*q8_row_bytes;
+                float * dst_e = (float *) dst_contiguous.get() + expert_row_offset*ne0;
+                if (ggml_sycl_mul_mat_vec_q_ncols_tiled_id(src0->type, src0_original + i02*nb02,
+                        vy_e, dst_e, (int) ne10, (int) ne01, (int) num_src1_rows,
+                        stride_col_y, stride_col_dst, stream)) {
+                    continue;
+                }
+            }
 
             ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row);
         }
@@ -6704,6 +6740,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+
+        ggml_sycl_inkling2_args inkling2;
+        if (ggml_sycl_inkling2_match(cgraph, i, inkling2)) {
+            ggml_sycl_inkling2_fused(*sycl_ctx, inkling2);
+            i += inkling2.n_nodes - 1;
             continue;
         }
 

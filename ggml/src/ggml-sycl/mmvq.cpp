@@ -369,6 +369,21 @@ static void mul_mat_vec_q_ncols(
     }
 }
 
+// bind the IQ lookup tables to the generic (vbq, bq8_1, iqs) signature so the
+// multi-column MMVQ template can be instantiated for the IQ formats
+static __dpct_inline__ float vec_dot_iq2_xxs_q8_1_ncols(const void * vbq, const block_q8_1 * bq8_1, const int & iqs) {
+    return vec_dot_iq2_xxs_q8_1(vbq, bq8_1, iqs, iq2xxs_grid, ksigns_iq2xs, kmask_iq2xs);
+}
+static __dpct_inline__ float vec_dot_iq2_xs_q8_1_ncols(const void * vbq, const block_q8_1 * bq8_1, const int & iqs) {
+    return vec_dot_iq2_xs_q8_1(vbq, bq8_1, iqs, iq2xs_grid);
+}
+static __dpct_inline__ float vec_dot_iq2_s_q8_1_ncols(const void * vbq, const block_q8_1 * bq8_1, const int & iqs) {
+    return vec_dot_iq2_s_q8_1(vbq, bq8_1, iqs);
+}
+static __dpct_inline__ float vec_dot_iq1_s_q8_1_ncols(const void * vbq, const block_q8_1 * bq8_1, const int & iqs) {
+    return vec_dot_iq1_s_q8_1(vbq, bq8_1, iqs, iq1s_grid_gpu);
+}
+
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_sycl_t vec_dot_q_sycl, int assert_qk>
 static void launch_mul_mat_vec_q(const void * vx, const void * vy, float * dst,
                                  const int ncols, const int nrows, const int ncols_dst,
@@ -405,6 +420,180 @@ static void launch_mul_mat_vec_q(const void * vx, const void * vy, float * dst,
         case 7: launch(std::integral_constant<int, 7>{}); break;
         case 8: launch(std::integral_constant<int, 8>{}); break;
         default: GGML_ABORT("unsupported ncols_dst=%d", ncols_dst);
+    }
+}
+
+bool ggml_sycl_mul_mat_vec_q_ncols_supports_type(enum ggml_type src0_type) {
+    switch (src0_type) {
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_S:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Tiled MMVQ: copy all K blocks of one weight row into local memory once, then sweep
+// every routed row. One launch per expert row tile, one global weight read per row.
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_sycl_t vec_dot_q_sycl, int MAX_BLOCKS>
+static void mul_mat_vec_q_ncols_tiled(
+        const void * __restrict__ vx,
+        const void * __restrict__ vy,
+        float * __restrict__ dst,
+        const int ncols,
+        const int nrows,
+        const int ncols_dst,
+        const int stride_col_y,
+        const int stride_col_dst,
+        uint8_t * w_local,
+        const sycl::nd_item<3> & item_ct1) {
+    constexpr int BLOCK_SIZE = sizeof(block_q_t);
+    const int row = item_ct1.get_group(2);
+    if (row >= nrows) {
+        return;
+    }
+
+    const int lane = item_ct1.get_local_id(2);
+    const int blocks_per_row = ncols / qk;
+    if (blocks_per_row > MAX_BLOCKS) {
+        return;
+    }
+
+    const uint8_t * xrow = (const uint8_t *) vx + (size_t) row * blocks_per_row * BLOCK_SIZE;
+    for (int b = lane; b < blocks_per_row * BLOCK_SIZE; b += WARP_SIZE) {
+        w_local[b] = xrow[b];
+    }
+    sycl::group_barrier(item_ct1.get_group());
+
+    const block_q8_1 * y = (const block_q8_1 *) vy;
+
+    for (int c0 = 0; c0 < ncols_dst; c0 += 8) {
+        const int nc = sycl::min(8, ncols_dst - c0);
+        float tmp[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (int i = 0; i < blocks_per_row; ++i) {
+            const int iby = i * (qk / QK8_1);
+            const void * xb = (const void *) (w_local + i * BLOCK_SIZE);
+            for (int j = 0; j < nc; ++j) {
+                const block_q8_1 * yb = &y[(c0 + j) * stride_col_y + iby];
+                for (int elem = 0; elem < qi / vdr; elem += WARP_SIZE) {
+                    const int iqs = elem + vdr * (lane % (qi / vdr));
+                    tmp[j] += vec_dot_q_sycl(xb, yb, iqs);
+                }
+            }
+        }
+
+        for (int j = 0; j < nc; ++j) {
+            for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+                tmp[j] += dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), tmp[j], mask);
+            }
+        }
+        if (lane == 0) {
+            for (int j = 0; j < nc; ++j) {
+                dst[(c0 + j) * stride_col_dst + row] = tmp[j];
+            }
+        }
+    }
+}
+
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_sycl_t vec_dot_q_sycl, int MAX_BLOCKS>
+static void launch_mul_mat_vec_q_ncols_tiled(
+        const void * vx, const void * vy, float * dst,
+        const int ncols, const int nrows, const int ncols_dst,
+        const int stride_col_y, const int stride_col_dst,
+        dpct::queue_ptr stream) {
+    const sycl::range<3> block_nums(1, 1, nrows);
+    const sycl::range<3> block_dims(1, 1, WARP_SIZE);
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<uint8_t, 1> w_local(sycl::range<1>(MAX_BLOCKS * sizeof(block_q_t)), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<3>(block_nums * block_dims, block_dims),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                mul_mat_vec_q_ncols_tiled<qk, qi, block_q_t, vdr, vec_dot_q_sycl, MAX_BLOCKS>(
+                    vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst,
+                    w_local.get_pointer(), item_ct1);
+            });
+    });
+}
+
+bool ggml_sycl_mul_mat_vec_q_ncols_tiled_id(
+    enum ggml_type     src0_type,
+    const void *       vx,
+    const void *       vy,
+    float *            dst,
+    int                ncols,
+    int                nrows,
+    int                ncols_dst,
+    int                stride_col_y,
+    int                stride_col_dst,
+    dpct::queue_ptr    stream) {
+    switch (src0_type) {
+        case GGML_TYPE_Q2_0:
+            launch_mul_mat_vec_q_ncols_tiled<QK2_0, QI2_0, block_q2_0, VDR_Q2_0_Q8_1_MMVQ, vec_dot_q2_0_q8_1, 32>(
+                vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+            return true;
+        case GGML_TYPE_IQ2_XXS:
+            launch_mul_mat_vec_q_ncols_tiled<QK_K, QI2_XXS/2, block_iq2_xxs, VDR_IQ2_XXS_Q8_1_MMVQ, vec_dot_iq2_xxs_q8_1_ncols, 32>(
+                vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+            return true;
+        case GGML_TYPE_IQ2_XS:
+            launch_mul_mat_vec_q_ncols_tiled<QK_K, QI2_XS/2, block_iq2_xs, VDR_IQ2_XS_Q8_1_MMVQ, vec_dot_iq2_xs_q8_1_ncols, 32>(
+                vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+            return true;
+        case GGML_TYPE_IQ2_S:
+            launch_mul_mat_vec_q_ncols_tiled<QK_K, QI2_S/2, block_iq2_s, VDR_IQ2_S_Q8_1_MMVQ, vec_dot_iq2_s_q8_1_ncols, 32>(
+                vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+            return true;
+        case GGML_TYPE_IQ1_S:
+            launch_mul_mat_vec_q_ncols_tiled<QK_K, QI1_S, block_iq1_s, VDR_IQ1_S_Q8_1_MMVQ, vec_dot_iq1_s_q8_1_ncols, 32>(
+                vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Multi-column MMVQ for one expert block: ncols_dst <= 8 columns share each weight block.
+bool ggml_sycl_mul_mat_vec_q_ncols_id(
+    enum ggml_type     src0_type,
+    const void *       vx,
+    const void *       vy,
+    float *            dst,
+    int                ncols,
+    int                nrows,
+    int                ncols_dst,
+    int                stride_col_y,
+    int                stride_col_dst,
+    dpct::queue_ptr    stream) {
+    if (ncols_dst < 1 || ncols_dst > 8) {
+        return false;
+    }
+    switch (src0_type) {
+        case GGML_TYPE_Q2_0:
+            launch_mul_mat_vec_q<QK2_0, QI2_0, block_q2_0, VDR_Q2_0_Q8_1_MMVQ, vec_dot_q2_0_q8_1, QK2_0>(
+                vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+            return true;
+        case GGML_TYPE_IQ2_XXS:
+            launch_mul_mat_vec_q<QK_K, QI2_XXS/2, block_iq2_xxs, VDR_IQ2_XXS_Q8_1_MMVQ, vec_dot_iq2_xxs_q8_1_ncols, QK_K>(
+                vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+            return true;
+        case GGML_TYPE_IQ2_XS:
+            launch_mul_mat_vec_q<QK_K, QI2_XS/2, block_iq2_xs, VDR_IQ2_XS_Q8_1_MMVQ, vec_dot_iq2_xs_q8_1_ncols, QK_K>(
+                vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+            return true;
+        case GGML_TYPE_IQ2_S:
+            launch_mul_mat_vec_q<QK_K, QI2_S/2, block_iq2_s, VDR_IQ2_S_Q8_1_MMVQ, vec_dot_iq2_s_q8_1_ncols, QK_K>(
+                vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+            return true;
+        case GGML_TYPE_IQ1_S:
+            launch_mul_mat_vec_q<QK_K, QI1_S, block_iq1_s, VDR_IQ1_S_Q8_1_MMVQ, vec_dot_iq1_s_q8_1_ncols, QK_K>(
+                vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+            return true;
+        default:
+            return false;
     }
 }
 
