@@ -4714,6 +4714,73 @@ static void ggml_compute_forward_l2_clip_f32(
     }
 }
 
+// MUL + L2_CLIP: the scaled tensor is never written, only the clipped result
+void ggml_compute_forward_l2_clip_mul_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * dst_clip,
+        ggml_tensor * mul) {
+    const ggml_tensor * x;
+    const ggml_tensor * s;
+
+    if (ggml_are_same_shape(mul->src[0], dst_clip)) {
+        x = mul->src[0];
+        s = mul->src[1];
+    } else {
+        x = mul->src[1];
+        s = mul->src[0];
+    }
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && s->type == GGML_TYPE_F32 && dst_clip->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(x, dst_clip));
+    GGML_ASSERT(s->ne[0] == x->ne[0] && s->ne[1] == x->ne[1] && s->ne[2] == 1 && s->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(dst_clip));
+    GGML_ASSERT(x->nb[0] == sizeof(float) && dst_clip->nb[0] == sizeof(float));
+    GGML_ASSERT(s->nb[0] == sizeof(float) && s->nb[1] == sizeof(float)*s->ne[0]);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne00 = x->ne[0];
+    const int64_t ne01 = x->ne[1];
+    const int64_t ne02 = x->ne[2];
+    const int64_t ne03 = x->ne[3];
+    const size_t  nb01 = x->nb[1];
+    const size_t  nb02 = x->nb[2];
+    const size_t  nb03 = x->nb[3];
+    const size_t  nb1  = dst_clip->nb[1];
+    const size_t  nb2  = dst_clip->nb[2];
+    const size_t  nb3  = dst_clip->nb[3];
+
+    float tau;
+    float eps;
+    memcpy(&tau, dst_clip->op_params + 0, sizeof(float));
+    memcpy(&eps, dst_clip->op_params + 4, sizeof(float));
+
+    const size_t s_row = sizeof(float)*s->ne[0];
+
+    for (int64_t i03 = 0; i03 < ne03; i03++) {
+        for (int64_t i02 = 0; i02 < ne02; i02++) {
+            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
+                const float * xp = (const float *) ((const char *) x->data + i01*nb01 + i02*nb02 + i03*nb03);
+                const float * sp = (const float *) ((const char *) s->data + i01*s_row);
+                float       * yp = (float *)       ((char *) dst_clip->data + i01*nb1 + i02*nb2 + i03*nb3);
+
+                ggml_float sum = 0.0;
+                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    const float v = xp[i00]*sp[i00];
+                    sum += (ggml_float)(v*v);
+                }
+
+                const float factor = fminf(1.0f, tau/(sqrtf((float) sum) + eps));
+
+                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    yp[i00] = xp[i00]*sp[i00]*factor;
+                }
+            }
+        }
+    }
+}
+
 void ggml_compute_forward_l2_clip(
         const ggml_compute_params * params,
         ggml_tensor * dst) {

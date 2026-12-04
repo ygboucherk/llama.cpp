@@ -5,6 +5,7 @@
 #include "simd-mappings.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "vec.h"
 
 // kvalues table (impl section) for the iq4_xs unpack
 #define GGML_COMMON_IMPL_CPP
@@ -1284,6 +1285,26 @@ static void tiled_store_window_scatter(const float * buf, int n_src0, int n_src1
 }
 
 
+// rms_norm + from_float in one pass over a raw row: the normalized F32 row is never stored
+static void tiled_rms_quantize_row(const float * x, void * y, int64_t k, float eps,
+                                   enum ggml_type type, ggml_from_float_t from_float) {
+    const ggml_float sum = ggml_vec_sum_sq_f32(k, x);
+    const float scale = 1.0f/sqrtf((float) (sum/k) + eps);
+    const int64_t bs = ggml_blck_size(type);
+    const size_t  ts = ggml_type_size(type);
+
+    GGML_ASSERT(bs <= QK_K);
+    GGML_ASSERT(k % bs == 0);
+
+    float tmp[QK_K];
+    for (int64_t i = 0; i < k; i += bs) {
+        for (int64_t j = 0; j < bs; ++j) {
+            tmp[j] = x[i + j]*scale;
+        }
+        from_float(tmp, (char *) y + (i/bs)*ts, bs);
+    }
+}
+
 // one (g, k) macrotile: zero the acc window, sweep K in 256 element slabs, scatter the result rows
 // rows points at this k window's routed src1 rows, row r at its base block
 template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS, bool FPSCALE = false>
@@ -1376,6 +1397,8 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
             } else {
                 tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kblk, 1);
             }
+            // 32x32 blocks: each weight and activation half-band is reused by the four
+            // 16x16 microtiles of the block before moving on, halving the L2 re-reads
             // 16x16 microtiles sweeping the window; repack each src1 band just-in-time
             // (j0-outer) so only the bands actually used are repacked and each is L1-hot
             for (int64_t ir1 = 0; ir1 < nrows; ir1 += TILED_MICRO) {
@@ -1648,6 +1671,8 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
                         tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kblk, 1);
                     }
 
+                    // 32x32 blocks: each weight and activation half-band is reused by the four
+                    // 16x16 microtiles of the block before moving on, halving the L2 re-reads
                     // 16x16 microtiles sweeping the window; repack each src1 band before first use
                     for (int64_t ir1 = iir1; ir1 < iir1_end; ir1 += MICRO) {
                         tiled_repack_src1_bias(&ws->src1, (int) (ir1 - iir1), 1, ACTBIAS, SUBBLK, BIAS, FPSCALE);
@@ -1697,6 +1722,8 @@ static void ggml_compute_forward_mul_mat_tiled_driver(
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
 
+    const bool src1_rms = src1->op == GGML_OP_RMS_NORM && src1->src[0] != NULL;
+
     if (src1->type != vec_dot_type) {
         char * wdata = (char *) params->wdata;
 
@@ -1708,15 +1735,30 @@ static void ggml_compute_forward_mul_mat_tiled_driver(
         assert(params->wsize >= ne13*nbw3);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    size_t bs = ggml_blck_size(vec_dot_type);
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-                    from_float((float *)((char *) src1->data + i13*src1->nb[3] + i12*src1->nb[2] + i11*src1->nb[1] + ne10_block_start*bs*src1->nb[0]),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0),
-                               (ne10_block_end - ne10_block_start) * bs);
+        if (src1_rms) {
+            float eps = 0.0f;
+            memcpy(&eps, src1->op_params, sizeof(eps));
+            const struct ggml_tensor * rms_src = src1->src[0];
+            const int64_t n_rows = ne11*ne12*ne13;
+            for (int64_t row = ith; row < n_rows; row += nth) {
+                const int64_t i13 = row / (ne12*ne11);
+                const int64_t i12 = (row - i13*ne12*ne11) / ne11;
+                const int64_t i11 = row - i13*ne12*ne11 - i12*ne11;
+                const float * x = (const float *) ((const char *) rms_src->data + i11*rms_src->nb[1] + i12*rms_src->nb[2] + i13*rms_src->nb[3]);
+                void        * y = wdata + i13*nbw3 + i12*nbw2 + i11*nbw1;
+                tiled_rms_quantize_row(x, y, ne10, eps, vec_dot_type, from_float);
+            }
+        } else {
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                        size_t bs = ggml_blck_size(vec_dot_type);
+                        int64_t ne10_block_start = (ith * ne10/bs) / nth;
+                        int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
+                        from_float((float *)((char *) src1->data + i13*src1->nb[3] + i12*src1->nb[2] + i11*src1->nb[1] + ne10_block_start*bs*src1->nb[0]),
+                                   (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0),
+                                   (ne10_block_end - ne10_block_start) * bs);
+                    }
                 }
             }
         }
