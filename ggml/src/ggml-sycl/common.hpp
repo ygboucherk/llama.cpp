@@ -344,6 +344,7 @@ struct sycl_device_info {
     sycl_hw_info hw_info;
     optimize_feature opt_feature;
     bool    usm_system_support; // support for USM system allocations
+    bool    usm_shared_support; // support for USM shared allocations
 #ifdef GGML_SYCL_GRAPH
     bool    graph_support;        // command graphs can be recorded and replayed
     bool    graph_update_support; // a finalized command graph can be updated
@@ -572,6 +573,7 @@ struct ggml_backend_sycl_context {
 
     // pool
     std::unique_ptr<ggml_sycl_pool> pools[GGML_SYCL_MAX_DEVICES];
+    // the per-expert MoE loop allocates from several threads: the vmm pool is a bump allocator, use a slot pool there
 
     std::unique_ptr<ggml_sycl_pool> host_pools[GGML_SYCL_MAX_DEVICES];
 

@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 
@@ -2210,6 +2211,20 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+// GGML_SCHED_TIMING: time spent inside ggml_backend_graph_compute_async per backend, the CPU splits run inline
+struct ggml_backend_sched_timing {
+    std::atomic<int64_t> t_cpu{0}, t_dev{0};
+    std::atomic<int64_t> n_cpu{0}, n_dev{0};
+    ~ggml_backend_sched_timing() {
+        if (getenv("GGML_SCHED_TIMING") == nullptr || (n_cpu == 0 && n_dev == 0)) {
+            return;
+        }
+        GGML_LOG_INFO("sched timing: cpu = %.2f ms (%lld splits), dev = %.2f ms (%lld splits)\n",
+                (int64_t) t_cpu/1000.0, (long long) n_cpu.load(), (int64_t) t_dev/1000.0, (long long) n_dev.load());
+    }
+};
+static ggml_backend_sched_timing g_sched_timing;
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -2250,7 +2265,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         if (!sched->callback_eval) {
+            static const bool sched_timing = getenv("GGML_SCHED_TIMING") != nullptr;
+            const int64_t t_split0 = sched_timing ? ggml_time_us() : 0;
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (sched_timing) {
+                const int64_t dt = ggml_time_us() - t_split0;
+                if (ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    g_sched_timing.t_cpu += dt;
+                    g_sched_timing.n_cpu += 1;
+                } else {
+                    g_sched_timing.t_dev += dt;
+                    g_sched_timing.n_dev += 1;
+                }
+            }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }

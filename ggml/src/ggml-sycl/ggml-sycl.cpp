@@ -14,6 +14,7 @@
 #include <array>
 #include <assert.h>
 #include <atomic>
+#include <thread>
 #include <cctype>
 #include <cinttypes>
 #include <cstddef>
@@ -104,6 +105,7 @@ int g_ggml_sycl_dev_debug = 0;
 int g_ggml_sycl_enable_optimize = 1;
 int g_ggml_sycl_enable_graph = 0;
 int g_ggml_sycl_enable_dnn = 1;
+
 int g_ggml_sycl_fa_onednn = 1;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
 int g_ggml_sycl_enable_mkl_fa = 1;
@@ -259,6 +261,7 @@ static ggml_sycl_device_info ggml_sycl_init() {
         info.devices[i].smpbo = prop.get_local_mem_size();
         info.devices[i].warp_size = WARP_SIZE;
         info.devices[i].usm_system_support = device.has(sycl::aspect::usm_system_allocations);
+        info.devices[i].usm_shared_support = device.has(sycl::aspect::usm_shared_allocations);
 
 #ifdef GGML_SYCL_GRAPH
         info.devices[i].graph_support        = device.has(sycl::aspect::ext_oneapi_limited_graph);
@@ -734,6 +737,11 @@ struct ggml_backend_sycl_buffer_context {
         std::vector<sycl::event> events;
         std::vector<bool> submitted;
         int next = 0;
+        // GGML_SYCL_UPLOAD_TIMING
+        int64_t t_memcpy_us  = 0;
+        int64_t t_enqueue_us = 0;
+        int64_t t_wait_us    = 0;
+        int64_t n_bytes      = 0;
     };
 
     int device;
@@ -744,9 +752,10 @@ struct ggml_backend_sycl_buffer_context {
     std::vector<ggml_tensor_extra_gpu *> tensor_extras;
     host_staging staging;
     bool is_usm_system;
+    bool is_shared;
 
-    ggml_backend_sycl_buffer_context(int device, void * dev_ptr, queue_ptr stream, bool is_usm_system) :
-        device(device), dev_ptr(dev_ptr), stream(stream), is_usm_system(is_usm_system) {
+    ggml_backend_sycl_buffer_context(int device, void * dev_ptr, queue_ptr stream, bool is_usm_system, bool is_shared = false) :
+        device(device), dev_ptr(dev_ptr), stream(stream), is_usm_system(is_usm_system), is_shared(is_shared) {
             check_allow_gpu_index(device);
             name = (GGML_SYCL_NAME + std::to_string(device));
             opt_feature = ggml_sycl_info().devices[device].opt_feature;
@@ -760,6 +769,12 @@ struct ggml_backend_sycl_buffer_context {
                 staging.submitted[i] = false;
             }
         }
+        if (getenv("GGML_SYCL_UPLOAD_TIMING") != nullptr && staging.n_bytes > 0) {
+            GGML_LOG_INFO("%s: upload staging: %.2f MiB, memcpy = %.2f ms, enqueue = %.2f ms, wait = %.2f ms, %.2f GB/s\n",
+                    __func__, staging.n_bytes/1024.0/1024.0, staging.t_memcpy_us/1000.0,
+                    staging.t_enqueue_us/1000.0, staging.t_wait_us/1000.0,
+                    staging.n_bytes/((staging.t_memcpy_us + staging.t_enqueue_us + staging.t_wait_us)/1e6)/1e9);
+        }
         if (staging.data != nullptr) {
             sycl::free(staging.data, *stream);
             staging.data = nullptr;
@@ -770,7 +785,9 @@ struct ggml_backend_sycl_buffer_context {
         drop_host_staging();
         if (dev_ptr != nullptr) {
             ggml_sycl_set_device(device);
-            if (is_usm_system)
+            if (is_shared)
+                sycl::free(dev_ptr, *stream);
+            else if (is_usm_system)
                 free_aligned_mem_host(dev_ptr);
             else
                 SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(dev_ptr, *stream)));
@@ -879,6 +896,39 @@ static bool ggml_sycl_buffer_init_staging(ggml_backend_sycl_buffer_context * ctx
     return ctx->staging.data != nullptr;
 }
 
+// copies through the pinned staging ring so that the device never reads mmap()ed pages directly
+// chunks pipeline on the in-order compute queue, so no drain per tensor is needed
+static void ggml_sycl_staged_upload(ggml_backend_sycl_buffer_context * ctx, char * dst, const char * src, size_t size) {
+    static const bool timing = getenv("GGML_SYCL_UPLOAD_TIMING") != nullptr;
+    queue_ptr stream    = ctx->stream;
+    size_t    remaining = size;
+    while (remaining > 0) {
+        const size_t chunk = std::min(remaining, ctx->staging_slot_size);
+        const int    slot  = ctx->staging.next;
+        ctx->staging.next = (ctx->staging.next + 1) % (int) ctx->staging.submitted.size();
+        const int64_t t0 = timing ? ggml_time_us() : 0;
+        if (ctx->staging.submitted[slot]) {
+            ctx->staging.events[slot].wait_and_throw();
+        }
+        const int64_t t1 = timing ? ggml_time_us() : 0;
+        void * stage = (char *) ctx->staging.data + slot * ctx->staging_slot_size;
+        memcpy(stage, src, chunk);
+        const int64_t t2 = timing ? ggml_time_us() : 0;
+        ctx->staging.events[slot] = stream->memcpy(dst, stage, chunk);
+        ctx->staging.submitted[slot] = true;
+        if (timing) {
+            const int64_t t3 = ggml_time_us();
+            ctx->staging.t_wait_us    += t1 - t0;
+            ctx->staging.t_memcpy_us  += t2 - t1;
+            ctx->staging.t_enqueue_us += t3 - t2;
+            ctx->staging.n_bytes      += chunk;
+        }
+        dst       += chunk;
+        src       += chunk;
+        remaining -= chunk;
+    }
+}
+
 static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *tensor,
                                                 const void *data, size_t offset,
@@ -889,28 +939,8 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
 
-    // copy through pinned memory so the device never reads mmap()ed pages directly
-    // chunks pipeline on the in-order compute queue, so no drain per tensor is needed
     if (ggml_sycl_buffer_init_staging(ctx)) {
-        queue_ptr    stream    = ctx->stream;
-        char *       dst       = (char *) tensor->data + offset;
-        const char * src       = (const char *) data;
-        size_t       remaining = size;
-        while (remaining > 0) {
-            const size_t chunk = std::min(remaining, ctx->staging_slot_size);
-            const int    slot  = ctx->staging.next;
-            ctx->staging.next = (ctx->staging.next + 1) % (int) ctx->staging.submitted.size();
-            if (ctx->staging.submitted[slot]) {
-                ctx->staging.events[slot].wait_and_throw();
-            }
-            void * stage = (char *) ctx->staging.data + slot * ctx->staging_slot_size;
-            memcpy(stage, src, chunk);
-            ctx->staging.events[slot] = stream->memcpy(dst, stage, chunk);
-            ctx->staging.submitted[slot] = true;
-            src       += chunk;
-            dst       += chunk;
-            remaining -= chunk;
-        }
+        ggml_sycl_staged_upload(ctx, (char *) tensor->data + offset, (const char *) data, size);
         return;
     }
 
@@ -1211,6 +1241,9 @@ struct ggml_backend_sycl_buffer_type_context {
 
     // each buffer type has its own stream
     queue_ptr stream = nullptr;
+
+    // allocate USM system memory: plain host memory the CPU can write and the device can read
+    bool shared = false;
 };
 
 static const char * ggml_backend_sycl_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
@@ -1256,10 +1289,18 @@ ggml_backend_sycl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
      */
     size_t alignment = MEM_SIZE_2M;
     size_t aligned_size = ((size + alignment - 1) / alignment) * alignment;
-    bool use_usm_system = check_usm_system(buft_ctx->device, aligned_size);
+    const bool use_shared = buft_ctx->shared;
+    bool use_usm_system = !use_shared && check_usm_system(buft_ctx->device, aligned_size);
 
     void * dev_ptr;
-    if (use_usm_system) {
+    if (use_shared) {
+        GGML_SYCL_DEBUG("[SYCL] allocating %zu Bytes with USM shared\n", size);
+        SYCL_CHECK(CHECK_TRY_ERROR(dev_ptr = (void *) sycl::malloc_shared(aligned_size, *stream)));
+        if (!dev_ptr) {
+            GGML_LOG_ERROR("%s: can't allocate %zu Bytes of shared memory\n", __func__, size);
+            return nullptr;
+        }
+    } else if (use_usm_system) {
         GGML_SYCL_DEBUG("[SYCL] allocating %zu Bytes with USM system\n", size);
         dev_ptr = (void *)aligned_malloc_host(alignment, aligned_size);
         if (!dev_ptr) {
@@ -1273,7 +1314,7 @@ ggml_backend_sycl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
           return nullptr;
         }
     }
-    ggml_backend_sycl_buffer_context * ctx = new  ggml_backend_sycl_buffer_context(buft_ctx->device, dev_ptr, buft_ctx->stream, use_usm_system);
+    ggml_backend_sycl_buffer_context * ctx = new  ggml_backend_sycl_buffer_context(buft_ctx->device, dev_ptr, buft_ctx->stream, use_usm_system, use_shared);
     return ggml_backend_buffer_init(buft, ggml_backend_sycl_buffer_interface, ctx, size);
 }
 catch (sycl::exception const &exc) {
@@ -1369,6 +1410,28 @@ ggml_backend_buffer_type_t ggml_backend_sycl_buffer_type(int device) {
         ggml_backend_sycl_buffer_type_initialized = true;
     }
     return &ggml_backend_sycl_buffer_types[device];
+}
+
+// buffer type that allocates USM system memory, the CPU writes it and the device reads it in place
+static ggml_backend_buffer_type_t ggml_backend_sycl_shared_buffer_type_for_device(int device) {
+    static struct ggml_backend_buffer_type buft[GGML_SYCL_MAX_DEVICES];
+    static bool initialized[GGML_SYCL_MAX_DEVICES] = { false };
+
+    if (!initialized[device]) {
+        if (!ggml_sycl_info().devices[device].usm_shared_support) {
+            return nullptr;
+        }
+        auto * ctx = new ggml_backend_sycl_buffer_type_context{
+            device, GGML_SYCL_NAME + std::to_string(device) + "_shared",
+            &(dpct::get_device(device).default_queue()), true };
+        buft[device] = {
+            /* .iface    = */ ggml_backend_sycl_buffer_type_interface,
+            /* .device   = */ nullptr,
+            /* .context  = */ ctx,
+        };
+        initialized[device] = true;
+    }
+    return &buft[device];
 }
 
 static ggml_backend_buffer_type_t ggml_backend_sycl_buffer_type(ggml_backend_sycl_context * ctx) {
@@ -5764,6 +5827,24 @@ static bool ggml_sycl_mmid_dp4a_enabled(void) {
     return enabled != 0;
 }
 
+// GGML_SYCL_MMID_TIMING: time the fallback MoE path, the host round trip is the only stage the GPU cannot overlap
+struct ggml_sycl_mmid_timing {
+    std::atomic<int64_t> t_wait{0};
+    std::atomic<int64_t> t_sort{0};
+    std::atomic<int64_t> t_launch{0};
+    std::atomic<int64_t> t_total{0};
+    std::atomic<int64_t> n_calls{0};
+    ~ggml_sycl_mmid_timing() {
+        if (getenv("GGML_SYCL_MMID_TIMING") == nullptr || n_calls == 0) {
+            return;
+        }
+        GGML_LOG_INFO("mmid timing: calls = %lld, wait = %.2f ms, sort = %.2f ms, launch = %.2f ms, total = %.2f ms\n",
+                (long long) n_calls.load(), (int64_t) t_wait/1000.0, (int64_t) t_sort/1000.0,
+                (int64_t) t_launch/1000.0, (int64_t) t_total/1000.0);
+    }
+};
+static ggml_sycl_mmid_timing g_mmid_timing;
+
 static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                                  ggml_tensor *dst) try {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
@@ -5824,6 +5905,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
     }
 
+    const bool   mmid_timing = getenv("GGML_SYCL_MMID_TIMING") != nullptr;
+    const int64_t t_mm0 = mmid_timing ? ggml_time_us() : 0;
+
     std::vector<char> ids_host(ggml_nbytes(ids));
     const char * ids_dev = (const char *) ids->data;
 
@@ -5834,6 +5918,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     // refill them: the grouped GEMM enqueues an async copy out of the tile schedule, so removing
     // this wait would let the next node overwrite a buffer the device is still reading
     SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+    const int64_t t_mm1 = mmid_timing ? ggml_time_us() : 0;
 
     ggml_tensor src0_row = *src0;
     ggml_tensor src1_row = *src1;
@@ -5885,8 +5970,13 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
     } else {
         const int64_t n_routed_rows = ids->ne[1] * n_ids;
+        const int src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
+        const size_t q8_row_bytes = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
+        const bool dp4a_supported = ggml_sycl_mmid_dp4a_enabled() &&
+            ggml_sycl_mul_mat_vec_q_2d_tiled_supported(src0->type, (int) ne10);
+
         ggml_sycl_pool_alloc<char> src1_contiguous(ctx.pool(), sizeof(float)*n_routed_rows*ne10);
-        ggml_sycl_pool_alloc<char>  dst_contiguous(ctx.pool(), sizeof(float)*n_routed_rows*ne0);
+        ggml_sycl_pool_alloc<char>  dst_contiguous(ctx.pool(), dp4a_supported ? 0 : sizeof(float)*n_routed_rows*ne0);
 
         src1_row.data = src1_contiguous.get();
         dst_row.data  =  dst_contiguous.get();
@@ -5904,6 +5994,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                                 expert_row_counts, expert_row_offsets, routed_row_src, skipped_row_dst);
 
         const int64_t n_valid_rows = (int64_t) routed_row_src.size();
+        const bool dp4a = dp4a_supported && n_valid_rows > 0;
+        const int64_t t_mm2 = mmid_timing ? ggml_time_us() : 0;
 
         ggml_sycl_pool_alloc<mmid_row_mapping> dev_row_mapping(ctx.pool(), n_routed_rows);
         SYCL_CHECK(CHECK_TRY_ERROR(
@@ -5952,13 +6044,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             });
         }
 
-        // non-XMX expert GEMM: the tiled MMVQ kernel keeps a weight row in local memory
-        // and sweeps all routed rows. GGML_SYCL_MMID_DP4A=1 opts in; the library GEMM
-        // is faster on ADL, see docs/development/inkling2-sycl.md.
-        const int src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
-        const size_t q8_row_bytes = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
-        const bool dp4a = ggml_sycl_mmid_dp4a_enabled() && n_valid_rows > 0 &&
-            ggml_sycl_mul_mat_vec_q_ncols_supports_type(src0->type);
+        // non-XMX expert GEMM: 8x8 tiled dp4a with both weight and activation tiles
+        // in local memory. GGML_SYCL_MMID_DP4A=1 opts in.
         ggml_sycl_pool_alloc<char> src1_q8(ctx.pool(), dp4a ? (size_t) n_routed_rows * q8_row_bytes : 0);
         if (dp4a) {
             quantize_row_q8_1_sycl<quantize_q8_1>((const float *) src1_contiguous.get(), src1_q8.get(),
@@ -6011,12 +6098,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
 
             if (dp4a) {
                 const int stride_col_y = src1_padded_cols / QK8_1;
-                const int stride_col_dst = (int) ne0;
                 const char * vy_e = src1_q8.get() + expert_row_offset*q8_row_bytes;
-                float * dst_e = (float *) dst_contiguous.get() + expert_row_offset*ne0;
-                if (ggml_sycl_mul_mat_vec_q_ncols_tiled_id(src0->type, src0_original + i02*nb02,
-                        vy_e, dst_e, (int) ne10, (int) ne01, (int) num_src1_rows,
-                        stride_col_y, stride_col_dst, stream)) {
+                if (ggml_sycl_mul_mat_vec_q_2d_tiled_id(src0->type, src0_original + i02*nb02,
+                        vy_e, dev_row_mapping.get() + expert_row_offset, dst_original, nb1, nb2,
+                        (int) ne10, (int) ne01, (int) num_src1_rows, stride_col_y, stream)) {
                     continue;
                 }
             }
@@ -6024,7 +6109,15 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row);
         }
 
-        if (n_valid_rows > 0) {
+        if (mmid_timing) {
+            const int64_t t_mm3 = ggml_time_us();
+            g_mmid_timing.t_wait   += t_mm1 - t_mm0;
+            g_mmid_timing.t_sort   += t_mm2 - t_mm1;
+            g_mmid_timing.t_launch += t_mm3 - t_mm2;
+            g_mmid_timing.t_total  += t_mm3 - t_mm0;
+            g_mmid_timing.n_calls  += 1;
+        }
+        if (n_valid_rows > 0 && !dp4a) {
             sycl::range<3> block_dims(1, 1, std::min((unsigned int)ne0, max_work_group_size));
             sycl::range<3> grid_dims(1, 1, n_valid_rows);
             stream->submit([&](sycl::handler &cgh) {
@@ -6579,7 +6672,14 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(buf->buft->iface.get_name == ggml_backend_sycl_buffer_type_get_name && "unsupported buffer type");
+    auto * buf_ctx = (ggml_backend_sycl_buffer_context *) buf->context;
+    // the source is usually mmap()ed, upload it through the pinned staging ring
+    // the copy runs on the upload queue so that it overlaps with the compute queue
+    if (ggml_sycl_buffer_init_staging(buf_ctx)) {
+        ggml_sycl_staged_upload(buf_ctx, (char *) tensor->data + offset, (const char *) data, size);
+        return;
+    }
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
     SYCL_CHECK(CHECK_TRY_ERROR(
         (stream)->memcpy((char *)tensor->data + offset, data, size)));
@@ -6600,7 +6700,7 @@ static void ggml_backend_sycl_get_tensor_async(ggml_backend_t backend,
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(buf->buft->iface.get_name == ggml_backend_sycl_buffer_type_get_name && "unsupported buffer type");
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
     SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
         data, (const char *)tensor->data + offset, size)));
@@ -6733,6 +6833,37 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
     return skip;
 }
 
+
+// TEMPORARY profiling (GGML_SYCL_PROF=1): serialized per-op timing
+struct sycl_prof_entry { char key[96]; double us; long n; };
+static sycl_prof_entry g_sycl_prof[512];
+static int g_sycl_prof_n = 0;
+static int g_sycl_prof_on = -1;
+static void sycl_prof_dump(void) {
+    double total = 0.0;
+    for (int i = 0; i < g_sycl_prof_n; i++) total += g_sycl_prof[i].us;
+    for (int i = 0; i < g_sycl_prof_n; i++) {
+        for (int j = i + 1; j < g_sycl_prof_n; j++) {
+            if (g_sycl_prof[j].us > g_sycl_prof[i].us) { sycl_prof_entry t = g_sycl_prof[i]; g_sycl_prof[i] = g_sycl_prof[j]; g_sycl_prof[j] = t; }
+        }
+    }
+    fprintf(stderr, "\n=== sycl op profile (serialized, total %.1f ms) ===\n", total/1000.0);
+    for (int i = 0; i < g_sycl_prof_n && i < 40; i++) {
+        fprintf(stderr, "%8.1f ms %5.1f%%  n=%-6ld %s\n", g_sycl_prof[i].us/1000.0, 100.0*g_sycl_prof[i].us/total, g_sycl_prof[i].n, g_sycl_prof[i].key);
+    }
+}
+static void sycl_prof_add(const ggml_tensor * node, double us) {
+    char key[96];
+    snprintf(key, sizeof(key), "%s/%s", ggml_op_name(node->op), ggml_type_name(node->src[0] ? node->src[0]->type : node->type));
+    for (int i = 0; i < g_sycl_prof_n; i++) {
+        if (strcmp(g_sycl_prof[i].key, key) == 0) { g_sycl_prof[i].us += us; g_sycl_prof[i].n++; return; }
+    }
+    if (g_sycl_prof_n < 512) {
+        snprintf(g_sycl_prof[g_sycl_prof_n].key, sizeof(g_sycl_prof[g_sycl_prof_n].key), "%s", key);
+        g_sycl_prof[g_sycl_prof_n].us = us; g_sycl_prof[g_sycl_prof_n].n = 1; g_sycl_prof_n++;
+    }
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -6852,7 +6983,17 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
+        if (g_sycl_prof_on < 0) {
+            const char * env = getenv("GGML_SYCL_PROF");
+            g_sycl_prof_on = env != NULL && atoi(env) != 0;
+            if (g_sycl_prof_on) atexit(sycl_prof_dump);
+        }
+        const int64_t pt0 = g_sycl_prof_on ? ggml_time_us() : 0;
         bool ok = ggml_sycl_compute_forward(*sycl_ctx, node);
+        if (g_sycl_prof_on) {
+            sycl_ctx->stream()->wait();
+            sycl_prof_add(node, (double) (ggml_time_us() - pt0));
+        }
         if (!ok) {
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
         }
@@ -7103,6 +7244,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
     // set the device on every call: a graph replay does not go through
     // ggml_backend_sycl_graph_compute_impl()
     ggml_sycl_set_main_device(sycl_ctx->device);
+
 
 #ifdef GGML_SYCL_GRAPH
     bool              use_sycl_graph = false;
@@ -8236,11 +8378,19 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
 catch (const sycl::exception &) { return false; }
 catch (...)                     { return false; }
 
+static ggml_backend_buffer_type_t ggml_backend_sycl_shared_buffer_type(ggml_backend_dev_t dev) {
+    auto * ctx = (ggml_backend_sycl_device_context *) dev->context;
+    return ggml_backend_sycl_shared_buffer_type_for_device(ctx->device);
+}
+
 static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, const char *name) {
     GGML_UNUSED(reg);
 
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
         return (void *)ggml_backend_sycl_split_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_sycl_shared_buffer_type") == 0) {
+        return (void *)ggml_backend_sycl_shared_buffer_type;
     }
 
     // Tensor parallelism (--split-mode tensor) entry points.

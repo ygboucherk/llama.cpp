@@ -701,6 +701,29 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 }
 #endif
 
+// memory that the kernel can hand out without swapping, 0 if unknown
+static size_t llama_available_mem() {
+#if defined(__linux__)
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (f == nullptr) {
+        return 0;
+    }
+    char line[256];
+    size_t res = 0;
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        unsigned long long kb = 0;
+        if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+            res = (size_t) kb * 1024;
+            break;
+        }
+    }
+    fclose(f);
+    return res;
+#else
+    return 0;
+#endif
+}
+
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
@@ -716,7 +739,17 @@ struct llama_mmap::impl {
                     strerror(errno));
         }
         // MAP_POPULATE would fault in the lazy ranges too
-        if (prefetch && lazy_ranges.empty()) { flags |= MAP_POPULATE; }
+        // do not fault in a model that does not fit in the available memory: the pages are evicted again,
+        // and the burst of faults makes the machine unresponsive while it loads
+        if (prefetch && lazy_ranges.empty()) {
+            const size_t avail = llama_available_mem();
+            if (avail == 0 || size <= avail*3/4) {
+                flags |= MAP_POPULATE;
+            } else {
+                LLAMA_LOG_INFO("%s: mapping of %zu MiB does not fit in the %zu MiB of available memory, not prefetching\n",
+                        __func__, size/1024/1024, avail/1024/1024);
+            }
+        }
 #endif
         addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
         if (addr == MAP_FAILED) {

@@ -91,27 +91,318 @@ handles one output row and reads the activation rows for that row. With about
 2304 output rows per expert and 128 experts, that is roughly 295k work-groups
 per MMID. Activation reads and work-group scheduling dominate.
 
+### 3. 2D tiled kernel
+
+`ggml_sycl_mul_mat_vec_q_2d_tiled_id()` stages 8 weight rows and 8 routed
+activation rows in local memory, computes an 8x8 tile with dp4a, and writes
+the result directly to the routed dst rows through the row map. This removes
+the `dst_contiguous` scatter and the per-row activation re-read of the
+weight-only kernel.
+
+The path is still behind `GGML_SYCL_MMID_DP4A=1` and is not benchmarked yet.
+The `src1_contiguous` gather and q8_1 quantization still happen before the
+kernel, so the next step is to quantize directly from the original routed
+rows and drop that buffer.
+
+### Measurements after the 2D kernel
+
+At `pp1024`, `-ngl 8`, the library GEMM path reached 19.44 t/s and the 2D
+per-slab dp4a path reached 7.07 t/s. The 2D kernel is still not competitive.
+The per-slab 16x8 tile cut the local footprint to about 3.4 KiB, but the
+activation rows are still re-read for every output-row tile and the work-group
+count remains high. A 16x16 column tile was also tried and hung the GPU queue
+on this part, likely from register and local-memory pressure; keep the column
+tile at 8.
+
+### Best GPU configuration on ADL
+
+The fastest hybrid found so far is:
+
+```sh
+GGML_SYCL_MMID_DP4A=0 GGML_SYCL_ENABLE_MKL_FA=0 \
+  llama-bench -p 1024 -n 0 -t 10 -fa 1 -ngl 99 -ncmoe 99
+```
+
+Single runs reached 35.21 t/s. A two-repeat run gave 32.39 +/- 3.12 t/s, so
+the page-cache spread is large.
+
+Disabling MKL FA matters on this part. MKL FA is described as an XMX path and
+needs a host sync; on ADL it measured 30.36 t/s versus 35.21 t/s with it off.
+Disabling oneDNN FA as well was slower at 28.17 t/s. Enabling SYCL graphs was
+slower at 29.64 t/s. The internal threadpool build was slower at 29.87 t/s.
+
+`pp2048 -ub 2048` was attempted on the 7.5 GiB host and was OOM-killed. Do not
+use it on this machine without reducing memory first.
+
 ### Conclusion
 
-Both dp4a paths are disabled by default:
+The dp4a paths are opt-in:
 
 ```sh
 GGML_SYCL_MMID_DP4A=0   # default, library GEMM
-GGML_SYCL_MMID_DP4A=1   # experimental dp4a path
+GGML_SYCL_MMID_DP4A=1   # experimental 2D tiled dp4a path
 ```
 
-Do not enable them without a new kernel design.
+Do not enable them without benchmarking. The 8-column, weight-only tiled, and
+2D per-slab versions were all slower than the library GEMM on the ADL iGPU.
+
+The 40 t/s target is not reached. The hybrid is now limited by the CPU MoE
+experts, while putting the experts on the GPU is slower because the iGPU has
+no XMX and the library fallback dequantizes each expert to F32 before GEMM.
 
 ## Next steps
 
-The viable GPU expert kernel needs 2D tiling:
+- Remove the `src1_contiguous` F32 gather for the 2D path by quantizing each
+  routed row directly into q8_1.
+- Add a device-side expert schedule so the host does not launch one kernel per
+  expert.
+- Keep the library GEMM fallback for every type and shape the 2D kernel does
+  not cover.
 
-- a work-group handles a tile of output rows, for example 8
-- weight rows for the tile stay in local memory
-- activation blocks for a tile of routed rows are also staged in local memory
-- the tile computes an 8x8 or 16x16 block before moving on
+## Streaming the experts from disk
 
-A persistent or grouped kernel with a device-side expert schedule is also
-needed so the GPU does not run hundreds of short per-expert launches. The
-current host-side per-expert loop cannot keep the GPU busy when almost every
-expert is active.
+The model is 7.22 GiB and the host has 7.6 GiB of RAM, so the experts have to be
+streamed from the NVMe drive. The MoE cache (`--moe-cache-mib`) was meant for
+this: the CPU reads the missing experts from the mmap and uploads them into a
+device buffer that the GPU computes from. The numbers below show that this path
+is much slower than keeping the experts on the CPU.
+
+Model: 24 blocks used twice, 128 experts, 8 used per token, 1.70 MiB per expert
+(gate_up + down), 259.5 MiB of experts per layer, 12.4 GiB of host experts.
+One decode token reads about 653 MiB of expert weights.
+
+Drive: 2.6 GB/s sequential, about 2.1 GB/s for random 1 MiB mmap reads on one
+thread, about 10 GB/s on four threads.
+
+### Do not fault in the whole mapping
+
+`llama_mmap` used `MAP_POPULATE` whenever prefetching was enabled, so loading
+the 7.4 GiB file faulted in all of it. On a 7.6 GiB host that leaves no room
+for the device buffers, and it is why `pp1024 -ub 1024` was OOM-killed. The
+mapping is now populated only when it fits in `MemAvailable`:
+
+| configuration | load peak RSS | pp1024 -ub 1024 |
+|---|---:|---:|
+| `MAP_POPULATE` | 5.4 GiB | OOM |
+| skip when larger than RAM | 1.5 GiB | 31.5 t/s (CPU), 32.3 t/s (SYCL) |
+
+### Decode
+
+| configuration | t/s |
+|---|---:|
+| CPU only, cold page cache | 3.3 - 4.7 |
+| CPU only, warm page cache | 7.5 - 8.7 |
+| SYCL, experts on the CPU (`-ngl 99 -ncmoe 99`) | 1.12 |
+| SYCL, MoE cache 512 MiB | 0.64 |
+| SYCL, MoE cache 2048 MiB (46% hit rate) | 0.64 |
+
+The MoE cache path spends its time in the upload, not in the GPU:
+
+| part | time per token, 2 GiB cache |
+|---|---:|
+| wait for the ids and synchronize | 9 ms |
+| LRU plan | 0.5 ms |
+| upload the missing experts | 890 ms |
+| graph compute (attention, router, MMID) | 670 ms |
+
+The upload moves 2138 MiB in 5.8 s, about 0.37 GB/s, because a single thread
+does `memcpy` from the mmap pages into the pinned staging buffer. The same
+random reads reach 10 GB/s on four threads, so a parallel prefetch could make
+the upload about 4x faster. Even then the token would take about 0.9 s, still
+slower than the CPU path.
+
+`ggml_backend_sycl_set_tensor_async()` used to pass the mmap pointer straight
+to `queue.memcpy()`, bypassing the pinned staging ring. Routing it through the
+staging ring improved the cache path from 0.45 to 0.64 t/s.
+
+### Prefill
+
+The SYCL backend has no prefill kernel for the quantized experts: the MMVQ
+kernels are decode only (`ne12 == 1`) and `ggml_sycl_supports_mmq()` returns
+false, so the library GEMM dequantizes to F32.
+
+On the full model, the MoE stays on the CPU and only attention runs on the GPU:
+
+| configuration | pp512 | pp1024 |
+|---|---:|---:|
+| CPU only | 29.9 | 31.5 |
+| SYCL, experts on the CPU | 28.7 | 32.3 |
+| SYCL, 4 blocks of experts forced to the GPU | 29.3 | - |
+
+Moving 4 of 24 blocks to the GPU changes the result by about 2%, so the GPU
+GEMM is not faster than the CPU for this quantization.
+
+A slice makes the GPU MoE measurable without the memory pressure: 8 experts,
+`loop.count` 2, 1.6 GiB, built with the GGUF slicer in `/tmp/slice_gguf.py`
+(fewer experts and fewer passes, all blocks kept). With all weights resident on
+the GPU, so no streaming and no copies:
+
+| configuration | ub 64, 88 tokens | ub 256, 176 tokens |
+|---|---:|---:|
+| CPU only | 54.7 t/s | 67.5 t/s |
+| SYCL, all weights on the GPU | 14.7 t/s | 30.3 t/s |
+| SYCL, experts on the CPU | 11.7 t/s | 21.1 t/s |
+
+The GPU MoE is 2.2x to 4.7x slower than the CPU even when the weights are
+already resident. Streaming them to the GPU can only add time. The prefill
+bottleneck is the GPU GEMM, not the weight transfer.
+
+When the scheduler does offload a host expert tensor during prefill, the copy
+is small: a 26-token ubatch copied 90 MiB through the staging ring in 124 ms,
+about 3% of the 3.6 s prompt eval. A second in-order queue for the uploads,
+with a barrier before the compute, was implemented and measured: it gave no
+improvement (167 ms/token with it, 137-168 ms/token without), because the copy
+and the compute share the same memory bandwidth on the iGPU. It was reverted.
+
+### Prefill through the MoE cache
+
+`LLAMA_MOE_CACHE_PREFILL=1` lets the MoE cache serve large batches as a
+streaming buffer instead of bypassing them:
+
+- each layer gets an identity slot map in host memory, expert `e` -> slot `e`,
+  so the graph reads the bank without the host looking at the router ids;
+- the copy callback uploads the whole layer (`n_expert` experts) into the bank
+  with `set_tensor_async`, and copies the identity map;
+- there is no `ggml_backend_synchronize` in the callback for this path, so the
+  CPU never reads the selected experts back;
+- the bank is bounded by `--moe-cache-mib` and the layer must fit in it,
+  otherwise the layer falls back to the CPU.
+
+On the slice at ub=64, 88 tokens:
+
+| configuration | t/s | PPL (ub 64) |
+|---|---:|---:|
+| CPU only | 54.7 | 1.4032 |
+| SYCL, all weights on the GPU | 14.7 | - |
+| SYCL, experts on the CPU (no cache) | 11.7 | - |
+| SYCL, prefill cache | 15.8 | 1.3962 |
+
+The cache uploads 546 MiB for the 88 tokens (68 layer uploads) into a 233 MiB
+bank. The perplexity matches the CPU path to 0.5%, which is the usual GPU vs
+CPU numeric difference, so the streamed weights are correct.
+
+The scheduler still orders the copy after the previous split with an event
+wait, which is required because the bank is single buffered: the upload for
+layer N+1 writes the slots layer N is reading. Double buffering the bank would
+remove that dependency, but the overlap measured no gain on this iGPU.
+
+### Prefetch
+
+The callback for layer N starts a thread that reads layer N+1 from the mmap
+into a host buffer. It runs while layer N computes, and the callback for layer
+N+1 joins it and uploads from the buffer. The upload itself is still ordered
+after layer N's compute, but the mmap read, which is the slow part, is hidden.
+
+On the slice the mmap is page cached, so the gain is small (13.9-16.2 t/s,
+within noise). It matters when the mmap pages come from the SSD, which is the
+full model case.
+
+### Direct write into a shared bank
+
+On an iGPU the bank does not have to be device memory. The SYCL backend now
+exposes `ggml_backend_sycl_shared_buffer_type`, which allocates with
+`sycl::malloc_shared`: the CPU writes it and the device reads it in place. With
+`LLAMA_MOE_CACHE_PREFILL=1` the cache uses it for the bank and the prefetch
+thread writes the conditioned layer straight into the bank, with no staging
+buffer and no `queue.memcpy`.
+
+The bank is double buffered when the budget allows `2*n_expert` slots. Layer N
+reads one half while the prefetch thread fills the other with layer N+1. The
+slot map is the identity map offset by the half, so the host never reads the
+router ids. The two halves plus the scheduler's existing split event give the
+ordering: a half is only rewritten after the layer that read it finished.
+
+On the 2-expert slice at ub 256 (88 tokens):
+
+| configuration | ms/token | t/s |
+|---|---:|---:|
+| CPU only | 8.0 | 124.5 |
+| device bank + upload | 29.7 | 33.7 |
+| shared bank + direct write | 22.0 | 45.5 |
+| shared bank + Q8_0 conditioning | 56.2 | 17.8 |
+| shared bank + Q8_0, SIMD quantize | 21.8 | 45.8 |
+
+The direct write is 26% faster than the staging upload. PPL at ub 64: CPU
+1.5856, raw shared bank 1.5439, Q8_0 1.5660, so both paths are correct.
+
+`LLAMA_MOE_CACHE_NO_SHARED=1` forces the device bank and the upload path, for
+comparison.
+
+The budget is allocated in two passes: a group that cannot hold even one layer
+never uses its share, so its share goes to the groups that can. On the full
+model only the 25-layer group qualifies, so it gets the whole budget and
+reaches `2*n_expert = 256` slots, which enables the double-buffered direct
+write. The staged upload then disappears entirely:
+
+| full model, pp64, 2.5 GiB cache | cond | upload | pp64 |
+|---|---:|---:|---:|
+| one pass, 159 slots, staged upload | 25.6 s | 4.3 s | 1.30 t/s |
+| two passes, 256 slots, direct write | 27.5 s | 0.0 s | 1.55-1.63 t/s |
+
+The conditioning is now the only CPU stage, and it is multithreaded (8 workers,
+about 4-6 cores busy, memory bound). Before, the single-threaded staging copy
+was the thread at 100% that starved the GPU.
+
+On the slice the same change is a slight regression, because the redistributed
+budget lets more groups reach the GPU and the GPU path is still slower than the
+CPU there. It does not matter for the full model, where only one group
+qualifies.
+
+### Fast CPU conditioning
+
+The reference `quantize_row_q8_0_ref` costs about 270 M weights/s, the dequant
+about 2700 M/s: the quantize, not the dequant, dominates the conditioning. The
+CPU backend exports `ggml_get_type_traits_cpu` as a proc address, and the cache
+uses its SIMD `from_float` for Q8_0. That takes the Q8_0 path from 56 to 21
+ms/token, so conditioning is now as cheap as the raw copy.
+
+| 2-expert slice, ub 256 | ms/token |
+|---|---:|
+| raw weights, shared bank | 22.0 |
+| Q8_0, reference quantize | 56.2 |
+| Q8_0, SIMD quantize | 21.3 |
+| F32, no GPU dequant | 22.0 |
+
+`LLAMA_MOE_CACHE_PREFILL_F32=1` conditions to F32 and needs no GPU dequant at
+all. It is not faster than Q8_0 or the raw path, so on this slice the GPU
+dequant is not the wall: the remaining ~13 ms/token over the CPU (8.0) is the
+GPU compute and graph overhead (attention, the per-expert loop, the SiTU round
+trip), not the weights. A custom int8 GEMM would save bank memory, but these
+measurements do not justify it on time.
+
+PPL at ub 64: CPU 1.5856, raw 1.5439, Q8_0 1.4914, F32 1.5060.
+
+### CPU side Q8_0 conditioning
+
+By default (`LLAMA_MOE_CACHE_PREFILL=1`) each layer is dequantized to Q8_0 on
+the CPU before the prefetch and the banks are allocated as Q8_0. This is the
+second bullet of the design: the CPU conditions, the GPU only runs the F32 GEMM.
+`LLAMA_MOE_CACHE_PREFILL_RAW=1` copies the host bytes unchanged, and
+`LLAMA_MOE_CACHE_PREFILL_F32=1` conditions to F32 (no GPU dequant, 4x the
+bytes, same speed, so Q8_0 is the default).
+
+It is numerically correct (PPL 1.3963 vs 1.4032 on the CPU at the same ubatch)
+and it uses 1 byte per weight: for the full model one layer is about 1.08 GiB
+of Q8_0 instead of about 4.1 GiB of F32, so the bank fits the budget.
+
+It is also 3.3x slower: 234 ms/token vs 72 ms/token on the slice. The reference
+`to_float` dequant of Q2_0/IQ1_S/IQ2 and `quantize_row_q8_0_ref` are scalar,
+and conditioning a layer costs more CPU time than the GPU dequant it removes.
+For the full model that is about 37G weights to convert per ubatch, far more
+than the 32 s prefill budget at the measured rate.
+
+So the idea is sound but needs a fast CPU dequant+quantize (or a GPU int8 GEMM
+that consumes Q8_0 directly) before it can pay off.
+
+### Conclusion
+
+The streaming design works as intended but does not pay off on this part. The
+upload is 4x slower than it needs to be because it is single-threaded, and even
+a perfect upload leaves the GPU path about 3x slower than the CPU. The limit is
+the GPU side: no XMX, no MMQ, and a decode path that is not limited by the
+weight bandwidth. The page cache already acts as an expert cache for the CPU
+path and does it without a copy.
+
+The next useful steps are a parallel upload and a prefill kernel for Q2_0 and
+NVFP4. Until then, `-ngl 99 -ncmoe 99` with the experts on the CPU is the
+fastest configuration for both prefill and decode.

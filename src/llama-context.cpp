@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -607,7 +608,29 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            // LLAMA_PINNED_BUDGET_MIB: cap on the device and pinned host memory, the MoE cache gets what the model leaves
+            const long budget_mib = getenv("LLAMA_PINNED_BUDGET_MIB") ? std::atol(getenv("LLAMA_PINNED_BUDGET_MIB")) : 0;
+            if (budget_mib > 0) {
+                const size_t budget = (size_t) budget_mib * 1024 * 1024;
+                size_t used = 0;
+                for (const auto & [buft, size] : model.memory_breakdown()) {
+                    if (!ggml_backend_buft_is_host(buft)) {
+                        used += size;
+                    }
+                }
+                // KV cache, compute buffers and the upload staging, roughly
+                const size_t reserve = 256ull * 1024 * 1024;
+                const size_t avail = budget > used + reserve ? budget - used - reserve : 0;
+                if (cparams.moe_cache_size > avail) {
+                    LLAMA_LOG_WARN("%s: MoE cache of %.2f MiB does not fit in the pinned budget of %.2f MiB (model on device = %.2f MiB), clamping to %.2f MiB\n",
+                            __func__, cparams.moe_cache_size/1024.0/1024.0, budget/1024.0/1024.0,
+                            used/1024.0/1024.0, avail/1024.0/1024.0);
+                    cparams.moe_cache_size = avail;
+                }
+            }
+            if (cparams.moe_cache_size > 0) {
+                moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            }
         }
 
         sched_reserve();
