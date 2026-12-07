@@ -701,7 +701,7 @@ bool ggml_sycl_mul_mat_vec_q_2d_tiled_id(
     }
 }
 
-bool ggml_sycl_mul_mat_vec_q_ncols_tiled_id(
+bool ggml_sycl_mul_mat_vec_q_ncols_tiled(
     enum ggml_type     src0_type,
     const void *       vx,
     const void *       vy,
@@ -2596,7 +2596,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
         (src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_Q2_0)) {
         const int stride_col_y   = src1_padded_col_size / QK8_1;
         const int stride_col_dst = dst->ne[0];
-        if (ggml_sycl_mul_mat_vec_q_ncols_tiled_id(src0->type, src0_dd_i, src1_ddq_i, dst_dd_i,
+        if (ggml_sycl_mul_mat_vec_q_ncols_tiled(src0->type, src0_dd_i, src1_ddq_i, dst_dd_i,
                 (int) ne00, (int) row_diff, (int) src1_ncols, stride_col_y, stride_col_dst, stream)) {
             return;
         }

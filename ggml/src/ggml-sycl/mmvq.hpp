@@ -135,9 +135,9 @@ bool ggml_sycl_mul_mat_vec_q_2d_tiled_id(
     int                stride_col_y,
     dpct::queue_ptr    stream);
 
-// Tiled variant: one launch per expert row tile, all K blocks of the weight row are
-// copied to local memory once and reused across every routed row.
-bool ggml_sycl_mul_mat_vec_q_ncols_tiled_id(
+// Tiled dense variant: all K blocks of one weight row are copied to local memory
+// once and reused across the activation batch.
+bool ggml_sycl_mul_mat_vec_q_ncols_tiled(
     enum ggml_type     src0_type,
     const void *       vx,
     const void *       vy,

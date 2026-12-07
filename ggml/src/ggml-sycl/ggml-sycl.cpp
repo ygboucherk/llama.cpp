@@ -5224,7 +5224,8 @@ static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const gg
     if (g_ggml_sycl_mmvq_iq_tiled &&
         (src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_Q2_0) &&
         src1->ne[1] <= 64) {
-        return true;
+        const int qk = src0->type == GGML_TYPE_Q2_0 ? QK2_0 : QK_K;
+        return src0->ne[0] % qk == 0 && src0->ne[0] / qk <= 32;
     }
     return false;
 }
