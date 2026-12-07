@@ -745,6 +745,7 @@ struct llama_prec_policy {
     std::unordered_map<const ggml_tensor *, ggml_prec> prec_src1;
 
     bool apply(ggml_tensor * res) const;
+    bool apply(ggml_tensor * res, const ggml_tensor * w) const;
 
     void load(llama_model_loader & ml, const llama_model & model);
 };

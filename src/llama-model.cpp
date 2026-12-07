@@ -1418,6 +1418,19 @@ bool llama_prec_policy::apply(ggml_tensor * res) const {
     return ggml_prec_set_src(res, it->second, 1);
 }
 
+bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
+    if (!res || !w) {
+        return false;
+    }
+
+    const auto it = prec_src1.find(w);
+    if (it == prec_src1.end()) {
+        return false;
+    }
+
+    return ggml_prec_set_src(res, it->second, 1);
+}
+
 void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model) {
     std::vector<std::string> tensor_names;
     if (!ml.get_arr(LLM_KV_GENERAL_TENSOR_EXTRA_NAME, tensor_names, false)) {

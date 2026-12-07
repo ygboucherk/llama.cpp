@@ -125,6 +125,17 @@ Findings:
   pressure and machine load, not a bank-size change.
 - Decode is gated to the host path. The ungated ring produced no text for a
   simple prompt; with the gate, the output matches the baseline at 0.8 t/s.
+- The looped `inkling2_loop` graph needs one ticket per layer use, not one per
+  layer. The old per-layer ticket reused the same host tensor when a block was
+  revisited, so the scheduler did not refill the bank after the slot had been
+  overwritten. Prefetch is disabled for that arch because `il + lookahead` is
+  not the next graph layer.
+- With the loop fix, the 2 KB PPL is 2539 (stream) vs 2596 (no stream), within
+  the slice noise. Before the fix the stream PPL was 200058.
+- The tiled IQ1_S/Q2_0 dense prefill kernel is enabled by
+  `GGML_SYCL_MMVQ_IQ_TILED` (default 1) for 9-64 columns. It improved pp64
+  from 7.95 to 10.77 t/s on the full model and was neutral to slightly slower
+  at pp128, so the gate keeps pp128+ on the dequant path.
 
 ## 1. Why generalize
 

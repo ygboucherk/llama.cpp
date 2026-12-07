@@ -118,6 +118,7 @@ LLAMA_MOE_CACHE_NO_SHARED=1      force a device bank instead of shared USM
 LLAMA_MOE_CACHE_PREFETCH_DEPTH=<n>  expert ring depth, default 2
 LLAMA_STREAM_CACHE_MIB=<n>       dense stream bank budget, default 128, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n>     dense layers prefetched ahead, default 2
+GGML_SYCL_MMVQ_IQ_TILED=1        tiled IQ1_S/Q2_0 dense prefill, 9-64 columns
 LLAMA_MOE_CACHE_TIMING_CSV=<path>  per-layer timing CSV
 ```
 

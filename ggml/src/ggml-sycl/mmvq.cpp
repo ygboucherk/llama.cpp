@@ -712,6 +712,10 @@ bool ggml_sycl_mul_mat_vec_q_ncols_tiled_id(
     int                stride_col_y,
     int                stride_col_dst,
     dpct::queue_ptr    stream) {
+    const int qk = src0_type == GGML_TYPE_Q2_0 ? QK2_0 : QK_K;
+    if (ncols % qk != 0 || ncols / qk > 32) {
+        return false;
+    }
     switch (src0_type) {
         case GGML_TYPE_Q2_0:
             launch_mul_mat_vec_q_ncols_tiled<QK2_0, QI2_0, block_q2_0, VDR_Q2_0_Q8_1_MMVQ, vec_dot_q2_0_q8_1, 32>(
@@ -2586,6 +2590,17 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
 
     const int64_t ne00     = src0->ne[0];
     const int64_t row_diff = row_high - row_low;
+
+    // raw IQ1_S/Q2_0 prefill: one weight row in local memory, swept over the batch
+    if (g_ggml_sycl_mmvq_iq_tiled && src1_ncols > MMVQ_MAX_BATCH_SIZE && src1_ncols <= 64 &&
+        (src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_Q2_0)) {
+        const int stride_col_y   = src1_padded_col_size / QK8_1;
+        const int stride_col_dst = dst->ne[0];
+        if (ggml_sycl_mul_mat_vec_q_ncols_tiled_id(src0->type, src0_dd_i, src1_ddq_i, dst_dd_i,
+                (int) ne00, (int) row_diff, (int) src1_ncols, stride_col_y, stride_col_dst, stream)) {
+            return;
+        }
+    }
 
 #ifdef GGML_SYCL_MMVQ_HAS_XMX
     if (ggml_sycl_mul_mat_vec_q_xmx(ctx.device, src0, dst, src0_dd_i, src1_ddq_i, dst_dd_i, row_diff, src1_ncols,

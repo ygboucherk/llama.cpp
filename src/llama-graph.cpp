@@ -1760,8 +1760,10 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
         return cur;
     }
     const auto & t = it->second;
-    if (ggml_tensor * x = res->get_hdmd_input(cur, t.rot)) {
-        return x;
+    if (getenv("LLAMA_HDMD_NO_CACHE") == nullptr) {
+        if (ggml_tensor * x = res->get_hdmd_input(cur, t.rot)) {
+            return x;
+        }
     }
     ggml_tensor * x = cur;
     if (t.perm_rep > 1) {
@@ -1776,7 +1778,9 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
         x = ggml_mul(ctx0, x, t.signs);
     }
     x = llama_mul_mat_hadamard(ctx0, x, t.rot);
-    res->set_hdmd_input(cur, t.rot, x);
+    if (getenv("LLAMA_HDMD_NO_CACHE") == nullptr) {
+        res->set_hdmd_input(cur, t.rot, x);
+    }
     return x;
 }
 
@@ -1825,6 +1829,17 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         if (stream_layer >= 0) {
             w_mm = stream_cache->get(w);
             stream_backend = stream_cache->backend();
+            if (getenv("LLAMA_STREAM_CACHE_DEBUG")) {
+                static int n_dbg = 0;
+                if (n_dbg < 5) {
+                    fprintf(stderr, "llama_stream_cache: mm layer %d w %p w_mm %p w_data %p mm_data %p\n",
+                            stream_layer, (void *) w, (void *) w_mm, w->data, w_mm->data);
+                    n_dbg++;
+                }
+            }
+            if (getenv("LLAMA_STREAM_CACHE_HOST") != nullptr) {
+                w_mm = w;
+            }
         }
     }
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
@@ -1836,13 +1851,20 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         res = ggml_mul_mat(ctx0, w_mm, cur_mm);
         stream_backend = nullptr;
     }
+    if (stream_backend != nullptr && getenv("LLAMA_STREAM_CACHE_CPU") != nullptr && backend_cpu != nullptr) {
+        stream_backend = backend_cpu;
+    }
     if (stream_backend != nullptr) {
         stream_cache->build_ticket(*this, stream_layer);
         ggml_backend_sched_set_tensor_backend(sched, w_mm, stream_backend);
         ggml_backend_sched_set_tensor_backend(sched, res, stream_backend);
     }
 
-    prec_policy.apply(res);
+    if (w_mm != w) {
+        prec_policy.apply(res, w);
+    } else {
+        prec_policy.apply(res);
+    }
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
