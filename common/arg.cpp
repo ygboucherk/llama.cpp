@@ -2426,6 +2426,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
     add_opt(common_arg(
+        {"--stream-weights"},
+        "keep the model weights in the CPU buffer and stream them to the GPU for prefill",
+        [](common_params & params) {
+            params.stream_weights = true;
+            params.no_op_offload = true;
+        }
+    ).set_env("LLAMA_ARG_STREAM_WEIGHTS"));
+    add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(
             "KV cache data type for K\n"

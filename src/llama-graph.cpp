@@ -1816,10 +1816,11 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
     // a streamed weight reads the bank view, but the Hadamard map, LoRA and scale still use the original
+    // the dense ring is a prefill optimization: decode reads the host weights
     ggml_tensor * w_mm = w;
     ggml_backend_t stream_backend = nullptr;
     int32_t stream_layer = -1;
-    if (stream_cache != nullptr) {
+    if (stream_cache != nullptr && n_tokens > 32) {
         stream_layer = stream_cache->layer_of(w);
         if (stream_layer >= 0) {
             w_mm = stream_cache->get(w);

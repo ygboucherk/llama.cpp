@@ -3657,6 +3657,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.stream_weights              =*/ false,
     };
 
     return result;

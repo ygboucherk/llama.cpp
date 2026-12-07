@@ -365,6 +365,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool stream_weights;  // keep the weights in the CPU buffer and stream them to the GPU for prefill
     };
 
     struct llama_sampler_seq_config {

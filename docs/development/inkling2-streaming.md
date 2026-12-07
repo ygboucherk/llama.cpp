@@ -110,6 +110,7 @@ Relevant controls:
 ```text
 --moe-cache-mib <n>          bank size
 --moe-cache-cpu-share <f>    share of decode misses computed on the CPU
+--stream-weights             keep the weights in the CPU buffer and stream them for prefill
 LLAMA_MOE_CACHE_PREFILL=1    enable the prefill bank
 LLAMA_MOE_CACHE_PREFILL_RAW=1    copy host bytes unchanged
 LLAMA_MOE_CACHE_PREFILL_F32=1    condition to F32
@@ -228,6 +229,17 @@ LLAMA_MOE_CACHE_TIMING=1 \
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p 64 -n 0 -ngl 99 -ncmoe 99 --moe-cache-mib 1024 -r 1
 ```
+
+Dense stream, prefill only:
+
+```sh
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 128 -n 0 -ngl 99 --stream-weights 1 -nopo 1 -r 1
+```
+
+`--stream-weights` is a load-time mode and applies to prefill; decode uses
+the host weights. `llama-bench` takes `<0|1>`; `llama-cli` and `llama-server`
+use the bare flag.
 
 Vulkan op offload test:
 

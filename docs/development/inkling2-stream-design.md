@@ -26,11 +26,16 @@ The first version is in:
 Controls:
 
 ```text
+--stream-weights                    keep the weights in the CPU buffer and stream them for prefill
 LLAMA_STREAM_CACHE_MIB=<n>          dense stream bank budget, default 128, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n>        layers prefetched ahead, default 2
 LLAMA_MOE_CACHE_PREFETCH_DEPTH=<n>  expert ring depth, default 2
 LLAMA_PINNED_BUDGET_MIB=<n>         total pinned budget, clamps both caches
 ```
+
+`--stream-weights` is a load-time mode. It forces the weights to the CPU
+buffer, keeps the layer assignment from `-ngl`, and disables op offload by
+default. `-ot` remains the per-tensor escape hatch.
 
 Behavior and limits:
 
@@ -43,6 +48,10 @@ Behavior and limits:
   passes for the actual activation shape. Otherwise the original host weight
   is used. This prevents the bank from being filled while the op runs on the
   CPU.
+- The dense stream is used only when `n_tokens > 32`, the same prefill
+  boundary as the MoE cache. Decode reads the host weights. Applying the ring
+  to decode produced no output in a `llama-cli` test; with the gate, the
+  output matches the baseline.
 - The bank is pinned. Keep `LLAMA_STREAM_CACHE_MIB` small, and set
   `LLAMA_PINNED_BUDGET_MIB` to the real system cap.
 - The expert ring uses the same budget logic; with a small bank it falls back
@@ -92,11 +101,13 @@ Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B):
 | pp512 | - | 21.98 t/s |
 | pp1024 | - | 17.77 t/s |
 
-Conditions: SYCL, `-p N -n 0 -ngl 99 -ot ".*=CPU" -nopo 1 -r 1`. Single
-repeat. The slice runs used explicit 128 MiB before it became the default;
+Conditions: SYCL, `-p N -n 0 -ngl 99 -ot ".*=CPU" -nopo 1 -r 1`. The
+equivalent load-time mode is `--stream-weights -nopo 1`. Single repeat. The slice runs used explicit 128 MiB before it became the default;
 the default produces the same 110.51 MiB bank on the slice. The full model is
 larger than RAM; its mapping is reclaimable page cache and the runs used swap.
 The pp1024 run was made while the PC was in use, so it is not a clean number.
+The slice pp8 row predates the `n_tokens > 32` gate; pp8 now uses the host
+path and should match the baseline.
 
 Findings:
 
@@ -112,6 +123,8 @@ Findings:
   dominates the total and is not pinned.
 - The full model reaches 21.98 t/s at pp512. The pp1024 drop is memory
   pressure and machine load, not a bank-size change.
+- Decode is gated to the host path. The ungated ring produced no text for a
+  simple prompt; with the gate, the output matches the baseline at 0.8 t/s.
 
 ## 1. Why generalize
 
@@ -243,10 +256,10 @@ tensors must stay in the CPU buffer (the mmap) while the graph uses bank
 views on the GPU. Today `-ngl` ties weight placement to op placement, and
 `-ot` / `-ncmoe` force individual tensors to the CPU. The stream path
 decouples the two: the source is a host weight, the bank view is the device
-weight, and the op follows the bank view. A `--stream-weights` flag can set
-the whole model to this mode; until it exists, `-ot` can express it per
-tensor. The budget must be computed after this assignment, because the
-model's device buffers shrink when the source weights move to the CPU.
+weight, and the op follows the bank view. `--stream-weights` sets the whole
+model to this mode; `-ot` remains the per-tensor escape hatch. The budget must
+be computed after this assignment, because the model's device buffers shrink
+when the source weights move to the CPU.
 
 ### 4.3 Ticket
 
@@ -606,9 +619,8 @@ Phase 4: hard budget.
 - Raw dense prefill: a backend that dequantizes raw blocks to F32 before the
   GEMM will make raw dense weights slower than expected. Measure each tensor
   class; keep Q8_0 as a per-bank reference if a dense raw path is too slow.
-- Source assignment: `-ngl` currently ties weight and op placement. The stream
-  path needs the source on the host and the bank on the device; a
-  `--stream-weights` flag is the clean way to express it.
+- Source assignment: `--stream-weights` keeps the source on the host and the
+  bank on the device; `-ot` is the per-tensor override.
 - Copy queue: SYCL shared USM is the only true zero-copy path today. Vulkan
   needs host import or a staging ring; do not assume parity.
 - Decode: the miss set is data-dependent. Do not spend the ring on it.
