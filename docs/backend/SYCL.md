@@ -30,6 +30,9 @@
 The llama.cpp SYCL backend is primarily designed for **Intel GPUs**.
 SYCL cross-platform capabilities enable support for other vendor GPUs as well.
 
+For the Inkling 2 CPU-prefetch / GPU-compute path, SYCL is the preferred
+backend. See [inkling2-streaming.md](../development/inkling2-streaming.md).
+
 ## Recommended Release
 
 ### Windows

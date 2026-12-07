@@ -4,6 +4,12 @@ This note records the SYCL work for Inkling 2 on the Alder Lake GT2 iGPU
 (Iris Xe, 80 EU). It covers the fused glue kernels, why an F16 build is not
 faster on this part, and the failed expert MMID experiments.
 
+For the current CPU-prefetch / GPU-compute path, its defaults, the partial
+prefill path, page-cache handling, and the Vulkan q8_0 fix, see
+[inkling2-streaming.md](inkling2-streaming.md). SYCL is the preferred backend
+for that path. The CPU expert path is still the fastest configuration on this
+iGPU.
+
 ## Fused Inkling 2 chains
 
 `ggml/src/ggml-sycl/inkling2.cpp` implements the GPU side of the glue chains
