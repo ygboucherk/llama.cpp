@@ -11,13 +11,20 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -335,7 +342,7 @@ static ggml_from_float_t llama_moe_cache_q8_from_float() {
 
 // dequantize an expert tensor to Q8_0, or straight to F32, multithreaded over rows
 // the GPU dequant Q8_0 -> F32 is a plain conversion, F32 needs no dequant at all
-static void condition_rows(const ggml_tensor * w, char * dst, int n_threads, bool to_f32) {
+static void condition_rows(const ggml_tensor * w, char * dst, int n_threads, bool to_f32, int32_t n_experts) {
     const ggml_type_traits * tt    = ggml_get_type_traits(w->type);
     const ggml_type_traits * tt_q8 = ggml_get_type_traits(GGML_TYPE_Q8_0);
     const ggml_from_float_t q8_from_float = to_f32 ? nullptr : llama_moe_cache_q8_from_float();
@@ -343,13 +350,12 @@ static void condition_rows(const ggml_tensor * w, char * dst, int n_threads, boo
 
     const int64_t ne0 = w->ne[0];
     const int64_t ne1 = w->ne[1];
-    const int64_t ne2 = w->ne[2];
     const size_t  row = to_f32 ? (size_t) ne0*sizeof(float)
                                : (size_t) ne0/ggml_blck_size(GGML_TYPE_Q8_0)*ggml_type_size(GGML_TYPE_Q8_0);
 
     auto work = [&](int tid) {
         std::vector<float> f32(ne0);
-        for (int64_t e = 0; e < ne2; ++e) {
+        for (int64_t e = 0; e < n_experts; ++e) {
             const char * src = (const char *) w->data + e*w->nb[2];
             char *       d   = dst + e*ne1*row;
             for (int64_t r = tid; r < ne1; r += n_threads) {
@@ -372,6 +378,114 @@ static void condition_rows(const ggml_tensor * w, char * dst, int n_threads, boo
         th.emplace_back(work, t);
     }
     work(0);
+    for (auto & x : th) {
+        x.join();
+    }
+}
+
+// the CPU part of a hybrid prefill must stay on the CPU, or the scheduler would offload the host experts
+static void force_backend(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_tensor * t,
+        const std::unordered_set<const ggml_tensor *> & keep,
+        std::unordered_set<const ggml_tensor *> & seen) {
+    if (t == nullptr || keep.count(t) != 0 || !seen.insert(t).second) {
+        return;
+    }
+    if (t->op != GGML_OP_NONE && backend != nullptr) {
+        ggml_backend_sched_set_tensor_backend(sched, t, backend);
+    }
+    if (t->view_src != nullptr) {
+        force_backend(sched, backend, t->view_src, keep, seen);
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        force_backend(sched, backend, t->src[i], keep, seen);
+    }
+}
+
+static void collect_tensor_nodes(const ggml_tensor * t, std::unordered_set<const ggml_tensor *> & out) {
+    if (t == nullptr || !out.insert(t).second) {
+        return;
+    }
+    if (t->view_src != nullptr) {
+        collect_tensor_nodes(t->view_src, out);
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        collect_tensor_nodes(t->src[i], out);
+    }
+}
+
+static bool is_cpu_buffer(const ggml_tensor * t) {
+    return t->buffer != nullptr && ggml_backend_buffer_get_type(t->buffer) == ggml_backend_cpu_buffer_type();
+}
+
+static void madvise_range(const void * ptr, size_t size, int advice) {
+#if defined(__linux__)
+    if (size == 0) {
+        return;
+    }
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) {
+        return;
+    }
+    const uintptr_t mask = (uintptr_t) page - 1;
+    const uintptr_t first = (uintptr_t) ptr & ~mask;
+    const uintptr_t last  = ((uintptr_t) ptr + size + mask) & ~mask;
+    if (last > first) {
+        madvise((void *) first, last - first, advice);
+    }
+#else
+    GGML_UNUSED(ptr);
+    GGML_UNUSED(size);
+    GGML_UNUSED(advice);
+#endif
+}
+
+static void prefetch_tensor(const ggml_tensor * t) {
+#if defined(__linux__)
+    madvise_range(t->data, ggml_nbytes(t), MADV_WILLNEED);
+#else
+    GGML_UNUSED(t);
+#endif
+}
+
+static void evict_tensor(const ggml_tensor * t, int32_t e0, int32_t e1) {
+#if defined(__linux__)
+    for (int32_t e = e0; e < e1; ++e) {
+        madvise_range((const char *) t->data + (size_t) e*t->nb[2], t->nb[2], MADV_DONTNEED);
+    }
+#else
+    GGML_UNUSED(t);
+    GGML_UNUSED(e0);
+    GGML_UNUSED(e1);
+#endif
+}
+
+// copy the cached experts of all tensors, one task per expert
+static void copy_rows_parallel(const std::vector<ggml_tensor *> & experts, const std::vector<char *> & dsts,
+        int32_t n_cached, int n_threads) {
+    if (experts.empty() || n_cached <= 0) {
+        return;
+    }
+    const size_t total = experts.size()*(size_t) n_cached;
+    const int    nth   = std::min<int>(n_threads, (int) total);
+    std::atomic<size_t> next{0};
+    auto work = [&]() {
+        for (;;) {
+            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= total) {
+                break;
+            }
+            const size_t ip = i/(size_t) n_cached;
+            const int32_t e = (int32_t) (i%(size_t) n_cached);
+            const ggml_tensor * w = experts[ip];
+            const size_t n = w->nb[2];
+            memcpy(dsts[ip] + (size_t) e*n, (const char *) w->data + (size_t) e*n, n);
+        }
+    };
+    std::vector<std::thread> th;
+    for (int t = 1; t < nth; ++t) {
+        th.emplace_back(work);
+    }
+    work();
     for (auto & x : th) {
         x.join();
     }
@@ -475,6 +589,7 @@ struct llama_moe_cache::impl {
     bool prefill     = false;
     bool prefill_q8  = false;
     bool prefill_f32 = false;
+    bool use_mmap    = false;
 
     // prefill prefetch: one thread reads the next layer from the mmap while the current layer computes
     std::thread       pf_thread;
@@ -490,9 +605,11 @@ struct llama_moe_cache::impl {
     std::vector<device> devices;
     std::vector<group> groups;
     std::vector<layer> layers;
+    ggml_backend_t backend_cpu = nullptr; // the CPU part of a partial prefill runs here
     std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
     std::unordered_map<const ggml_tensor *, int32_t> prefill_of; // identity slot map -> layer
+    std::unordered_map<const ggml_tensor *, int32_t> tensor_refs; // host expert -> number of layers that use it
 
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
@@ -521,6 +638,14 @@ struct llama_moe_cache::impl {
         const bool prefill_raw = prefill && getenv("LLAMA_MOE_CACHE_PREFILL_RAW") != nullptr;
         prefill_f32 = prefill && !prefill_raw && getenv("LLAMA_MOE_CACHE_PREFILL_F32") != nullptr;
         prefill_q8  = prefill && !prefill_raw && !prefill_f32;
+        use_mmap    = model.has_mmap();
+
+        for (ggml_backend_t backend : backends) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                backend_cpu = backend;
+                break;
+            }
+        }
 
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -575,6 +700,7 @@ struct llama_moe_cache::impl {
             for (const ggml_tensor * t : experts) {
                 it->host_bytes         += ggml_nbytes(t);
                 devices[id].host_bytes += ggml_nbytes(t);
+                tensor_refs[t]++;
             }
         }
         if (groups.empty()) {
@@ -584,7 +710,8 @@ struct llama_moe_cache::impl {
 
         // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
         // one extra slot at the end, CUDA MMQ can read past the last expert
-        n_zero = cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
+        // partial prefill keeps one zero slot for the experts that the CPU computes
+        n_zero = prefill ? 1 : (cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0);
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft_bank);
             size_t res = 0;
@@ -636,7 +763,7 @@ struct llama_moe_cache::impl {
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
 
-        const int32_t min_slots = prefill ? 0 : n_expert_used;
+        const int32_t min_slots = prefill ? 1 : n_expert_used;
         auto max_slots_of = [&](const group & g) {
             const int32_t n_expert = g.ref[0]->ne[2];
             // prefill only needs one layer, or two halves to fill one while the GPU reads the other
@@ -653,7 +780,7 @@ struct llama_moe_cache::impl {
         for (group & g : groups) {
             const device & d = devices[g.id];
             grow_slots(g, (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes));
-            if (g.n_slots < min_slots || (prefill && g.n_slots < g.ref[0]->ne[2])) {
+            if (g.n_slots < min_slots) {
                 g.n_slots = 0;
             }
         }
@@ -788,9 +915,20 @@ struct llama_moe_cache::impl {
                     }
                     if (layers[il].slot_map_prefill != nullptr) {
                         int32_t * slots = (int32_t *) layers[il].slot_map_prefill->data;
-                        const int32_t half = g.pf_double ? (il % 2)*g.ref[0]->ne[2] : 0;
-                        for (int32_t e = 0; e < layers[il].slot_map_prefill->ne[1]; ++e) {
-                            slots[e] = half + e;
+                        const int32_t n_expert = g.ref[0]->ne[2];
+                        const int32_t n_cached = std::min(g.n_slots, n_expert);
+                        const int32_t half = g.pf_double ? (il % 2)*n_expert : 0;
+                        for (int32_t e = 0; e < n_expert; ++e) {
+                            // experts past the bank go to the zero slot, the CPU map computes them
+                            slots[e] = e < n_cached ? half + e : half + g.n_slots;
+                        }
+                    }
+                    if (prefill && layers[il].cpu_map != nullptr) {
+                        int32_t * cpu_map = (int32_t *) layers[il].cpu_map->data;
+                        const int32_t n_expert = g.ref[0]->ne[2];
+                        const int32_t n_cached = std::min(g.n_slots, n_expert);
+                        for (int32_t e = 0; e < n_expert; ++e) {
+                            cpu_map[e] = e < n_cached ? -1 : e;
                         }
                     }
                 }
@@ -888,11 +1026,14 @@ struct llama_moe_cache::impl {
             return nullptr;
         }
 
-        // large batches read the whole layer through an identity slot map, if the bank can hold every expert
-        // the host does not read the selected experts back, the CPU only uploads the layer
-        if (prefill && n_tokens > max_batch && !cpu_part && l.slot_map_prefill != nullptr &&
-                l.slot_map_prefill->ne[1] <= groups[l.ig].n_slots) {
-            return l.slot_map_prefill;
+        // large batches read the whole layer through the prefill slot map
+        // a full bank uses the identity map; a partial bank maps the experts past n_slots to the zero slot
+        // and the CPU map computes those experts, so the host never reads the selected experts back
+        if (prefill && n_tokens > max_batch && l.slot_map_prefill != nullptr) {
+            const int32_t n_slots = groups[l.ig].n_slots;
+            if (n_slots >= l.slot_map_prefill->ne[1] || (n_slots > 0 && cpu_part)) {
+                return l.slot_map_prefill;
+            }
         }
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
@@ -908,6 +1049,14 @@ struct llama_moe_cache::impl {
     ggml_tensor * get_cpu_map(int32_t il, int64_t n_tokens) const {
         if (il < 0 || il >= (int32_t) layers.size() || layers[il].cpu_map == nullptr) {
             return nullptr;
+        }
+        if (prefill) {
+            // a full prefill bank has no CPU misses
+            if (groups[layers[il].ig].n_slots >= layers[il].cpu_map->ne[1]) {
+                return nullptr;
+            }
+            // build_experts forces the CPU part to the CPU, so the offload check below does not apply
+            return backend_cpu != nullptr ? layers[il].cpu_map : nullptr;
         }
         // the scheduler would run the CPU part on a device that offloads such batches from host weights
         ggml_tensor probe = {};
@@ -965,56 +1114,63 @@ struct llama_moe_cache::impl {
         return n;
     }
 
-    // fill buf with the whole layer, as Q8_0 if prefill_q8 is set, raw bytes otherwise
-    void prepare_layer(const std::vector<ggml_tensor *> & experts, std::vector<char> & buf) const {
+    // fill buf with the cached experts of a layer, as Q8_0 if prefill_q8 is set, raw bytes otherwise
+    void prepare_layer(const std::vector<ggml_tensor *> & experts, std::vector<char> & buf, int32_t n_cached) const {
         const int64_t t0 = timing ? ggml_time_us() : 0;
         size_t need = 0;
         for (const ggml_tensor * w : experts) {
-            need += (size_t) w->ne[2]*bank_stride(w);
+            need += (size_t) n_cached*bank_stride(w);
         }
         buf.resize(need);
+        std::vector<char *> dsts;
+        dsts.reserve(experts.size());
         size_t o = 0;
         for (const ggml_tensor * w : experts) {
-            const size_t n = (size_t) w->ne[2]*bank_stride(w);
-            if (prefill_q8 || prefill_f32) {
-                condition_rows(w, buf.data() + o, n_threads, prefill_f32);
-            } else {
-                memcpy(buf.data() + o, w->data, n);
+            dsts.push_back(buf.data() + o);
+            o += (size_t) n_cached*bank_stride(w);
+        }
+        if (prefill_q8 || prefill_f32) {
+            for (size_t ip = 0; ip < experts.size(); ++ip) {
+                condition_rows(experts[ip], dsts[ip], n_threads, prefill_f32, n_cached);
             }
-            o += n;
+        } else {
+            copy_rows_parallel(experts, dsts, n_cached, n_threads);
         }
         if (timing) {
             t_cond_us += ggml_time_us() - t0;
         }
     }
 
-    // write the whole layer into the bank half, the bank must be CPU writable
-    void write_layer_direct(const layer & l, int32_t half) const {
+    // write the cached experts of a layer into the bank half, the bank must be CPU writable
+    void write_layer_direct(const layer & l, int32_t half, int32_t n_cached) const {
         const int64_t t0 = timing ? ggml_time_us() : 0;
         const group & g = groups[l.ig];
+        std::vector<char *> dsts;
+        dsts.reserve(l.experts.size());
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w = l.experts[ip];
-            char * dst = (char *) g.banks[ip]->data + (size_t) half * w->ne[2] * bank_stride(w);
-            const size_t n = (size_t) w->ne[2]*bank_stride(w);
-            if (prefill_q8 || prefill_f32) {
-                condition_rows(w, dst, n_threads, prefill_f32);
-            } else {
-                memcpy(dst, w->data, n);
+            dsts.push_back((char *) g.banks[ip]->data + (size_t) half * w->ne[2] * bank_stride(w));
+        }
+        if (prefill_q8 || prefill_f32) {
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                condition_rows(l.experts[ip], dsts[ip], n_threads, prefill_f32, n_cached);
             }
+        } else {
+            copy_rows_parallel(l.experts, dsts, n_cached, n_threads);
         }
         if (timing) {
             t_cond_us += ggml_time_us() - t0;
         }
     }
 
-    // upload the prepared layer into the bank half
-    void upload_layer(ggml_backend_t backend, const layer & l, int32_t half) {
+    // upload the prepared cached experts into the bank half
+    void upload_layer(ggml_backend_t backend, const layer & l, int32_t half, int32_t n_cached) {
         const int64_t t0 = timing ? ggml_time_us() : 0;
         size_t off = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w = l.experts[ip];
             ggml_tensor       * bank = groups[l.ig].banks[ip];
-            const size_t n = (size_t) w->ne[2]*bank_stride(w);
+            const size_t n = (size_t) n_cached*bank_stride(w);
             ggml_backend_tensor_set_async(backend, bank, pf_buf.data() + off,
                     (size_t) half * w->ne[2] * bank_stride(w), n);
             stats_prefill.bytes += n;
@@ -1025,19 +1181,49 @@ struct llama_moe_cache::impl {
         }
     }
 
+    void prefetch_layer(const layer & l) const {
+        if (!use_mmap) {
+            return;
+        }
+        for (const ggml_tensor * w : l.experts) {
+            if (is_cpu_buffer(w)) {
+                prefetch_tensor(w);
+            }
+        }
+    }
+
+    void evict_layer(const layer & l, int32_t n_cached) const {
+        if (!use_mmap) {
+            return;
+        }
+        for (const ggml_tensor * w : l.experts) {
+            if (!is_cpu_buffer(w)) {
+                continue;
+            }
+            const auto it = tensor_refs.find(w);
+            if (it != tensor_refs.end() && it->second > 1) {
+                continue;
+            }
+            evict_tensor(w, 0, std::min(n_cached, (int32_t) w->ne[2]));
+        }
+    }
+
     // prepare the next layer while the current one computes
     void start_prefetch(int32_t il_next) {
         const layer & ln = layers[il_next];
         const group & gn = groups[ln.ig];
+        const int32_t n_expert = gn.ref[0]->ne[2];
+        const int32_t n_cached = gn.pf_double ? n_expert : std::min(gn.n_slots, n_expert);
+        prefetch_layer(layers[il_next]);
         pf_layer = il_next;
         if (devices[gn.id].bank_cpu && gn.pf_double) {
             const int32_t half = il_next % 2;
-            pf_thread = std::thread([this, il_next, half] {
-                write_layer_direct(layers[il_next], half);
+            pf_thread = std::thread([this, il_next, half, n_cached] {
+                write_layer_direct(layers[il_next], half, n_cached);
             });
         } else {
-            pf_thread = std::thread([this, il_next] {
-                prepare_layer(layers[il_next].experts, pf_buf);
+            pf_thread = std::thread([this, il_next, n_cached] {
+                prepare_layer(layers[il_next].experts, pf_buf, n_cached);
             });
         }
     }
@@ -1061,20 +1247,23 @@ struct llama_moe_cache::impl {
             }
 
             const int32_t half = g.pf_double ? il % 2 : 0;
+            const int32_t n_expert = g.ref[0]->ne[2];
+            const int32_t n_cached = g.pf_double ? n_expert : std::min(g.n_slots, n_expert);
 
             if (devices[g.id].bank_cpu && g.pf_double) {
                 // the prefetch wrote this half in place, no copy is needed
                 if (pf_layer != il) {
-                    write_layer_direct(l, half);
+                    write_layer_direct(l, half, n_cached);
                 }
             } else {
-                // the buffer holds the whole layer, prepare it here if it was not prefetched
+                // the buffer holds the cached experts, prepare it here if it was not prefetched
                 if (pf_layer != il) {
-                    prepare_layer(l.experts, pf_buf);
+                    prepare_layer(l.experts, pf_buf, n_cached);
                 }
-                upload_layer(backend, l, half);
+                upload_layer(backend, l, half, n_cached);
             }
             stats_prefill.misses += l.experts.size();
+            evict_layer(l, n_cached);
 
             // the identity map, e -> e (offset by the bank half)
             ggml_backend_tensor_set_async(backend, dst, l.slot_map_prefill->data, 0, ggml_nbytes(l.slot_map_prefill));
@@ -1304,7 +1493,13 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         // the cached experts and the misses computed from the host experts, each reads the others as zero
         // the cached experts come first in the graph, so that they are computed while the misses are
         ggml_build_forward_expand(g.gf, experts);
-        experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.cpu_ids, false, user_data));
+        std::unordered_set<const ggml_tensor *> keep;
+        collect_tensor_nodes(experts, keep);
+        ggml_tensor * cpu_experts = build(cur, selected_experts, lookup.cpu_ids, false, user_data);
+        // the scheduler would offload the host experts of a large batch to the device
+        std::unordered_set<const ggml_tensor *> seen;
+        force_backend(g.sched, pimpl->backend_cpu, cpu_experts, keep, seen);
+        experts = ggml_add(g.ctx0, experts, cpu_experts);
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }
 
