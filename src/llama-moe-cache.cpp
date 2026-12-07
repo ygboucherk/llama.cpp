@@ -11,6 +11,7 @@
 #include "ggml-quants.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -22,6 +23,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -344,7 +349,73 @@ static ggml_from_float_t llama_moe_cache_q8_from_float() {
 
 // Q2_0 stores (q - 1) * d with q in [0, 3]; Q8_0 needs the max abs per 32-value block.
 // The scale cancels in q8 = round(x / (amax/127)), so the values come from an integer table.
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#define LLAMA_Q2_0_AVX2 1
+__attribute__((target("avx2")))
+static void quantize_row_q8_0_from_q2_0_avx2(const block_q2_0 * src, block_q8_0 * dst, int64_t k) {
+    GGML_ASSERT(k % QK2_0 == 0);
+
+    // expand 8 packed bytes into 32 bytes of 0..3, four values per input byte
+    static const std::array<uint32_t, 256> expand = [] {
+        std::array<uint32_t, 256> t{};
+        for (int b = 0; b < 256; ++b) {
+            t[b] = (uint32_t) (b & 3) |
+                   ((uint32_t) ((b >> 2) & 3) << 8) |
+                   ((uint32_t) ((b >> 4) & 3) << 16) |
+                   ((uint32_t) ((b >> 6) & 3) << 24);
+        }
+        return t;
+    }();
+
+    const __m256i abs_lut = _mm256_setr_epi8(
+        1, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    const __m256i lut1 = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(-127, 0, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+    const __m256i lut2 = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(-64, 0, 64, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+
+    const int64_t nb = k / QK2_0;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float d = GGML_FP16_TO_FP32(src[b].d);
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t * qs = src[b].qs + h*(QK2_0/2/4);
+            uint32_t e[8];
+            for (int i = 0; i < 8; ++i) {
+                e[i] = expand[qs[i]];
+            }
+            const __m256i qv = _mm256_loadu_si256((const __m256i *) e);
+            const __m256i aq = _mm256_shuffle_epi8(abs_lut, qv);
+
+            __m128i m = _mm_max_epu8(_mm256_castsi256_si128(aq), _mm256_extracti128_si256(aq, 1));
+            m = _mm_max_epu8(m, _mm_srli_si128(m, 8));
+            m = _mm_max_epu8(m, _mm_srli_si128(m, 4));
+            m = _mm_max_epu8(m, _mm_srli_si128(m, 2));
+            m = _mm_max_epu8(m, _mm_srli_si128(m, 1));
+            const int max_abs = _mm_cvtsi128_si32(m) & 0xFF;
+
+            block_q8_0 & out = dst[b*2 + h];
+            out.d = GGML_FP32_TO_FP16(max_abs ? max_abs*d/127.0f : 0.0f);
+
+            const __m256i q8 = max_abs == 2 ? _mm256_shuffle_epi8(lut2, qv) :
+                               max_abs == 1 ? _mm256_shuffle_epi8(lut1, qv) :
+                                              _mm256_setzero_si256();
+            _mm256_storeu_si256((__m256i *) out.qs, q8);
+        }
+    }
+}
+#else
+#define LLAMA_Q2_0_AVX2 0
+#endif
+
 static void quantize_row_q8_0_from_q2_0(const block_q2_0 * src, block_q8_0 * dst, int64_t k) {
+#if LLAMA_Q2_0_AVX2
+    static const bool has_avx2 = ggml_cpu_has_avx2();
+    if (has_avx2) {
+        quantize_row_q8_0_from_q2_0_avx2(src, dst, k);
+        return;
+    }
+#endif
     GGML_ASSERT(k % QK2_0 == 0);
     const int64_t nb = k / QK2_0;
     for (int64_t b = 0; b < nb; ++b) {
