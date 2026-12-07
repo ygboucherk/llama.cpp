@@ -642,10 +642,19 @@ struct llama_moe_cache::impl {
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         timing     = getenv("LLAMA_MOE_CACHE_TIMING") != nullptr;
-        prefill    = getenv("LLAMA_MOE_CACHE_PREFILL") != nullptr;
+        // the prefill bank is the default; LLAMA_MOE_CACHE_PREFILL=0 keeps the paged path only
+        const auto env_flag = [](const char * name, bool def) {
+            const char * v = getenv(name);
+            if (v == nullptr) {
+                return def;
+            }
+            return !(v[0] == '0' && v[1] == '\0');
+        };
+        prefill    = env_flag("LLAMA_MOE_CACHE_PREFILL", true);
         max_batch  = prefill ? 1 : 32;
-        const bool prefill_raw = prefill && getenv("LLAMA_MOE_CACHE_PREFILL_RAW") != nullptr;
-        prefill_f32 = prefill && !prefill_raw && getenv("LLAMA_MOE_CACHE_PREFILL_F32") != nullptr;
+        // Q8_0 is the safe prefill bank; raw host bytes are opt-in until the loop path is fixed
+        const bool prefill_raw = prefill && env_flag("LLAMA_MOE_CACHE_PREFILL_RAW", false);
+        prefill_f32 = prefill && !prefill_raw && env_flag("LLAMA_MOE_CACHE_PREFILL_F32", false);
         prefill_q8  = prefill && !prefill_raw && !prefill_f32;
         use_mmap    = model.has_mmap();
 
@@ -732,7 +741,7 @@ struct llama_moe_cache::impl {
             }
         }
         if (groups.empty()) {
-            LLAMA_LOG_WARN("%s: no layer has all of its experts in host memory, MoE cache is disabled\n", __func__);
+            LLAMA_LOG_INFO("%s: no layer has all of its experts in host memory, MoE cache is disabled\n", __func__);
             return;
         }
 

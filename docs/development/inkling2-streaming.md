@@ -108,11 +108,11 @@ GPU cached part and the CPU miss part, with no approximation.
 Relevant controls:
 
 ```text
---moe-cache-mib <n>          bank size
+--moe-cache-mib <n>          bank size, default 1024, 0 disables
 --moe-cache-cpu-share <f>    share of decode misses computed on the CPU
 --stream-weights             keep the weights in the CPU buffer and stream them for prefill
-LLAMA_MOE_CACHE_PREFILL=1    enable the prefill bank
-LLAMA_MOE_CACHE_PREFILL_RAW=1    copy host bytes unchanged
+LLAMA_MOE_CACHE_PREFILL=0    disable the prefill bank (default on)
+LLAMA_MOE_CACHE_PREFILL_RAW=1    copy host bytes unchanged (opt-in, loop path not fixed yet)
 LLAMA_MOE_CACHE_PREFILL_F32=1    condition to F32
 LLAMA_MOE_CACHE_NO_SHARED=1      force a device bank instead of shared USM
 LLAMA_MOE_CACHE_PREFETCH_DEPTH=<n>  expert ring depth, default 2
@@ -122,9 +122,11 @@ GGML_SYCL_MMVQ_IQ_TILED=1        tiled IQ1_S/Q2_0 dense prefill, 9-64 columns
 LLAMA_MOE_CACHE_TIMING_CSV=<path>  per-layer timing CSV
 ```
 
-Q8_0 is the default prefill bank. It is about 1 byte per weight. Raw host bytes
-are about 4x smaller for IQ1_S/Q2_0 and avoid CPU conditioning, but cost more
-GPU dequant work. F32 is about 4x larger than Q8_0.
+Q8_0 is the default prefill bank. It is about 1 byte per weight and is
+validated for the loop model. Raw host bytes are about 4x smaller for
+IQ1_S/Q2_0 and avoid CPU conditioning, but the raw expert path is not correct
+for the loop model yet, so it is opt-in with
+`LLAMA_MOE_CACHE_PREFILL_RAW=1`. F32 is about 4x larger than Q8_0.
 
 ## Parallel prefetch and page-cache control
 
@@ -225,11 +227,15 @@ SYCL streaming cache test:
 ```sh
 source /opt/intel/oneapi/setvars.sh
 
-LLAMA_MOE_CACHE_PREFILL=1 LLAMA_MOE_CACHE_PREFILL_RAW=1 \
 LLAMA_MOE_CACHE_TIMING=1 \
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p 64 -n 0 -ngl 99 -ncmoe 99 --moe-cache-mib 1024 -r 1
 ```
+
+The 1024 MiB bank and the prefill path are now the defaults. Q8_0 is the
+default prefill bank. `--moe-cache-mib 0` disables the bank;
+`LLAMA_MOE_CACHE_PREFILL=0` keeps the paged path only;
+`LLAMA_MOE_CACHE_PREFILL_RAW=1` opts into raw host bytes.
 
 Dense stream, prefill only:
 

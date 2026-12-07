@@ -607,7 +607,7 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0) {
+        if (cparams.moe_cache_size > 0 && model.hparams.n_expert > 0) {
             // LLAMA_PINNED_BUDGET_MIB: cap on the device and pinned host memory, the MoE cache gets what the model leaves
             const long budget_mib = getenv("LLAMA_PINNED_BUDGET_MIB") ? std::atol(getenv("LLAMA_PINNED_BUDGET_MIB")) : 0;
             if (budget_mib > 0) {
@@ -629,7 +629,12 @@ llama_context::llama_context(
                 }
             }
             if (cparams.moe_cache_size > 0) {
-                moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+                try {
+                    moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+                } catch (const std::exception & e) {
+                    LLAMA_LOG_WARN("%s: MoE cache disabled: %s\n", __func__, e.what());
+                    cparams.moe_cache_size = 0;
+                }
             }
         }
 
@@ -4482,7 +4487,7 @@ llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
-        /*.moe_cache_size              =*/ 0,
+        /*.moe_cache_size              =*/ 1024ull * 1024 * 1024,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
