@@ -7,6 +7,8 @@
 
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
+#include "ggml-impl.h"
+#include "ggml-quants.h"
 
 #include <algorithm>
 #include <atomic>
@@ -340,6 +342,38 @@ static ggml_from_float_t llama_moe_cache_q8_from_float() {
     return fn;
 }
 
+// Q2_0 stores (q - 1) * d with q in [0, 3]; Q8_0 needs the max abs per 32-value block.
+// The scale cancels in q8 = round(x / (amax/127)), so the values come from an integer table.
+static void quantize_row_q8_0_from_q2_0(const block_q2_0 * src, block_q8_0 * dst, int64_t k) {
+    GGML_ASSERT(k % QK2_0 == 0);
+    const int64_t nb = k / QK2_0;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float d = GGML_FP16_TO_FP32(src[b].d);
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t * qs = src[b].qs + h*(QK2_0/2/4);
+            int max_abs = 0;
+            for (int j = 0; j < QK8_0; ++j) {
+                const int q = (qs[j >> 2] >> ((j & 3) << 1)) & 3;
+                max_abs = std::max(max_abs, q > 1 ? q - 1 : 1 - q);
+            }
+            block_q8_0 & out = dst[b*2 + h];
+            out.d = GGML_FP32_TO_FP16(max_abs ? max_abs*d/127.0f : 0.0f);
+            for (int j = 0; j < QK8_0; ++j) {
+                const int q = (qs[j >> 2] >> ((j & 3) << 1)) & 3;
+                int q8 = 0;
+                if (max_abs == 2) {
+                    static const int8_t tab[4] = { -64, 0, 64, 127 };
+                    q8 = tab[q];
+                } else if (max_abs == 1) {
+                    static const int8_t tab[4] = { -127, 0, 127, 0 };
+                    q8 = tab[q];
+                }
+                out.qs[j] = (int8_t) q8;
+            }
+        }
+    }
+}
+
 // dequantize an expert tensor to Q8_0, or straight to F32, multithreaded over rows
 // the GPU dequant Q8_0 -> F32 is a plain conversion, F32 needs no dequant at all
 static void condition_rows(const ggml_tensor * w, char * dst, int n_threads, bool to_f32, int32_t n_experts) {
@@ -361,6 +395,9 @@ static void condition_rows(const ggml_tensor * w, char * dst, int n_threads, boo
             for (int64_t r = tid; r < ne1; r += n_threads) {
                 if (to_f32) {
                     tt->to_float(src + r*w->nb[1], (float *) (d + r*row), ne0);
+                } else if (w->type == GGML_TYPE_Q2_0) {
+                    quantize_row_q8_0_from_q2_0((const block_q2_0 *) (src + r*w->nb[1]),
+                            (block_q8_0 *) (d + r*row), ne0);
                 } else {
                     tt->to_float(src + r*w->nb[1], f32.data(), ne0);
                     if (q8_from_float != nullptr) {
