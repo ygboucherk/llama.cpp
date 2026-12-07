@@ -633,6 +633,36 @@ llama_context::llama_context(
             }
         }
 
+        // LLAMA_STREAM_CACHE_MIB: dense weights of GPU layers streamed from the mmap into a device bank
+        // default 128 MiB, set to 0 to disable
+        if (const long stream_mib = getenv("LLAMA_STREAM_CACHE_MIB") ? std::atol(getenv("LLAMA_STREAM_CACHE_MIB")) : 128; stream_mib > 0) {
+            size_t stream_size = (size_t) stream_mib * 1024 * 1024;
+            if (const long budget_mib = getenv("LLAMA_PINNED_BUDGET_MIB") ? std::atol(getenv("LLAMA_PINNED_BUDGET_MIB")) : 0; budget_mib > 0) {
+                const size_t budget = (size_t) budget_mib * 1024 * 1024;
+                size_t used = cparams.moe_cache_size;
+                for (const auto & [buft, size] : model.memory_breakdown()) {
+                    if (!ggml_backend_buft_is_host(buft)) {
+                        used += size;
+                    }
+                }
+                const size_t reserve = 256ull * 1024 * 1024;
+                const size_t avail = budget > used + reserve ? budget - used - reserve : 0;
+                if (stream_size > avail) {
+                    LLAMA_LOG_WARN("%s: stream cache of %.2f MiB does not fit in the pinned budget, clamping to %.2f MiB\n",
+                            __func__, stream_size/1024.0/1024.0, avail/1024.0/1024.0);
+                    stream_size = avail;
+                }
+            }
+            if (stream_size > 0) {
+                const int stream_depth = getenv("LLAMA_STREAM_CACHE_DEPTH") ? std::max(1, std::atoi(getenv("LLAMA_STREAM_CACHE_DEPTH"))) : 2;
+                try {
+                    stream_cache = std::make_unique<llama_stream_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, stream_size, stream_depth);
+                } catch (const std::exception & e) {
+                    LLAMA_LOG_WARN("%s: stream cache disabled: %s\n", __func__, e.what());
+                }
+            }
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -2929,6 +2959,9 @@ uint32_t llama_context::graph_max_nodes() const {
     if (cparams.moe_cache_size > 0) {
         res += 32u*model.hparams.n_layer_all;
     }
+    if (stream_cache) {
+        res += 4u*model.hparams.n_layer_all;
+    }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
@@ -3086,6 +3119,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.stream_cache =*/ stream_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -3136,6 +3170,12 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+    if (stream_cache) {
+        stream_cache->reset_prefetch();
+    }
+    if (moe_cache) {
+        moe_cache->reset_prefetch();
+    }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
@@ -3149,6 +3189,11 @@ ggml_status llama_context::graph_compute(
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
+
+    // the tickets of the dense stream
+    if (lctx->stream_cache && lctx->stream_cache->copy(backend, src, dst, graph)) {
+        return true;
+    }
 
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
@@ -4144,6 +4189,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     }
     if (moe_cache) {
         for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
+            ret[buft].context += size;
+        }
+    }
+    if (stream_cache) {
+        for (const auto & [buft, size] : stream_cache->memory_breakdown()) {
             ret[buft].context += size;
         }
     }

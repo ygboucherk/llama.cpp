@@ -114,6 +114,10 @@ LLAMA_MOE_CACHE_PREFILL=1    enable the prefill bank
 LLAMA_MOE_CACHE_PREFILL_RAW=1    copy host bytes unchanged
 LLAMA_MOE_CACHE_PREFILL_F32=1    condition to F32
 LLAMA_MOE_CACHE_NO_SHARED=1      force a device bank instead of shared USM
+LLAMA_MOE_CACHE_PREFETCH_DEPTH=<n>  expert ring depth, default 2
+LLAMA_STREAM_CACHE_MIB=<n>       dense stream bank budget, default 128, 0 disables
+LLAMA_STREAM_CACHE_DEPTH=<n>     dense layers prefetched ahead, default 2
+LLAMA_MOE_CACHE_TIMING_CSV=<path>  per-layer timing CSV
 ```
 
 Q8_0 is the default prefill bank. It is about 1 byte per weight. Raw host bytes
@@ -200,6 +204,10 @@ The GPU expert path is the limiting factor, not the transfer. Even with all
 expert weights resident, the GPU path was 2.2x to 4.7x slower than the CPU on
 this iGPU.
 
+The generalized dense stream is separate. Its first measurements, the 113.83
+MiB default bank, and the full-model pp64-1024 results are in
+[inkling2-stream-design.md](inkling2-stream-design.md#01-first-measurements).
+
 ## Usage
 
 Fastest current configuration on this machine: experts on CPU, attention on
@@ -243,6 +251,8 @@ configuration.
 
 ## Related documentation
 
+- `docs/development/inkling2-stream-design.md`: generalized host-weight
+  streaming, the ticket and ring design, and the measurement plan.
 - `docs/development/inkling2-sycl.md`: SYCL kernels, fusions, and earlier
   streaming experiments.
 - `docs/backend/SYCL.md`: SYCL build and environment variables.

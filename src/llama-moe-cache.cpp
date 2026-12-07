@@ -523,7 +523,7 @@ struct llama_moe_cache::impl {
         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
         size_t host_bytes = 0;
         int32_t n_slots = 0;
-        bool pf_double = false;           // two halves of n_expert slots, the CPU fills one while the GPU reads the other
+        int32_t n_ring = 1;               // bank layers for the direct ring, 1 if not buffered
         moe_cache_lru lru;
     };
 
@@ -578,9 +578,16 @@ struct llama_moe_cache::impl {
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
     stats stats_prefill; // whole layer uploads for large batches
+    mutable std::atomic<int64_t> t_read_us{0};
     mutable std::atomic<int64_t> t_cond_us{0};
     mutable std::atomic<int64_t> t_up_us{0};
     mutable std::atomic<int64_t> t_join_us{0};
+
+    // per-layer prefill timing, in microseconds
+    mutable std::vector<int64_t> t_read_layer;
+    mutable std::vector<int64_t> t_cond_layer;
+    mutable std::vector<int64_t> t_up_layer;
+    mutable std::vector<int64_t> t_wait_layer;
 
     // LLAMA_MOE_CACHE_PREFILL: serve large batches from the banks with an identity slot map and a whole layer upload
     // the layer is conditioned to Q8_0 on the CPU by default: 1 byte per weight, the GPU dequant is a plain conversion
@@ -591,13 +598,15 @@ struct llama_moe_cache::impl {
     bool prefill_f32 = false;
     bool use_mmap    = false;
 
-    // prefill prefetch: one thread reads the next layer from the mmap while the current layer computes
-    std::thread       pf_thread;
-    std::vector<char> pf_buf;
-    int32_t           pf_layer = -1;
+    // prefill prefetch: layers ahead of the GPU, one thread per layer in flight
+    int32_t                        prefetch_depth = 2; // LLAMA_MOE_CACHE_PREFETCH_DEPTH
+    std::map<int32_t, std::thread> pf_threads;
+    std::vector<bool>              pf_prefetched;
+    std::vector<std::vector<char>> pf_bufs;
 
     // LLAMA_MOE_CACHE_TIMING: time spent in copy(), to find the bottleneck
     bool    timing = false;
+    mutable FILE * timing_csv = nullptr; // LLAMA_MOE_CACHE_TIMING_CSV
     int64_t t_sync_us   = 0;
     int64_t t_plan_us   = 0;
     int64_t t_upload_us = 0;
@@ -639,6 +648,25 @@ struct llama_moe_cache::impl {
         prefill_f32 = prefill && !prefill_raw && getenv("LLAMA_MOE_CACHE_PREFILL_F32") != nullptr;
         prefill_q8  = prefill && !prefill_raw && !prefill_f32;
         use_mmap    = model.has_mmap();
+
+        if (const char * depth = getenv("LLAMA_MOE_CACHE_PREFETCH_DEPTH"); depth != nullptr) {
+            prefetch_depth = std::max(1, atoi(depth));
+        }
+        pf_prefetched.assign(model.layers.size(), false);
+        pf_bufs.resize(prefetch_depth + 1);
+
+        t_read_layer.assign(model.layers.size(), 0);
+        t_cond_layer.assign(model.layers.size(), 0);
+        t_up_layer.assign(model.layers.size(), 0);
+        t_wait_layer.assign(model.layers.size(), 0);
+        if (const char * path = getenv("LLAMA_MOE_CACHE_TIMING_CSV"); path != nullptr && *path != '\0') {
+            timing_csv = fopen(path, "wb");
+            if (timing_csv == nullptr) {
+                LLAMA_LOG_WARN("%s: failed to open %s\n", __func__, path);
+            } else {
+                timing = true;
+            }
+        }
 
         for (ggml_backend_t backend : backends) {
             if (ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
@@ -766,8 +794,8 @@ struct llama_moe_cache::impl {
         const int32_t min_slots = prefill ? 1 : n_expert_used;
         auto max_slots_of = [&](const group & g) {
             const int32_t n_expert = g.ref[0]->ne[2];
-            // prefill only needs one layer, or two halves to fill one while the GPU reads the other
-            return prefill ? std::min<int32_t>(2*n_expert, g.layers.size()*n_expert) : g.layers.size()*n_expert;
+            // prefill needs a few layers so that the CPU can fill one while the GPU reads another
+            return prefill ? std::min<int32_t>((prefetch_depth + 1)*n_expert, g.layers.size()*n_expert) : g.layers.size()*n_expert;
         };
         auto grow_slots = [&](group & g, size_t budget) {
             const int32_t max_slots = max_slots_of(g);
@@ -811,7 +839,10 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
                 continue;
             }
-            g.pf_double = prefill && g.n_slots >= 2*n_expert;
+            g.n_ring = prefill ? std::min<int32_t>(prefetch_depth + 1, g.n_slots / n_expert) : 1;
+            if (g.n_ring < 1) {
+                g.n_ring = 1;
+            }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
             n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
             n_tensors_host  += g.layers.size()*((n_zero > 0 ? 3 : 1) + (prefill ? 1 : 0)); // slot maps, CPU map and prefill map
@@ -916,8 +947,8 @@ struct llama_moe_cache::impl {
                     if (layers[il].slot_map_prefill != nullptr) {
                         int32_t * slots = (int32_t *) layers[il].slot_map_prefill->data;
                         const int32_t n_expert = g.ref[0]->ne[2];
-                        const int32_t n_cached = std::min(g.n_slots, n_expert);
-                        const int32_t half = g.pf_double ? (il % 2)*n_expert : 0;
+                        const int32_t n_cached = g.n_ring >= 2 ? n_expert : std::min(g.n_slots, n_expert);
+                        const int32_t half = g.n_ring >= 2 ? (il % g.n_ring)*n_expert : 0;
                         for (int32_t e = 0; e < n_expert; ++e) {
                             // experts past the bank go to the zero slot, the CPU map computes them
                             slots[e] = e < n_cached ? half + e : half + g.n_slots;
@@ -926,7 +957,7 @@ struct llama_moe_cache::impl {
                     if (prefill && layers[il].cpu_map != nullptr) {
                         int32_t * cpu_map = (int32_t *) layers[il].cpu_map->data;
                         const int32_t n_expert = g.ref[0]->ne[2];
-                        const int32_t n_cached = std::min(g.n_slots, n_expert);
+                        const int32_t n_cached = g.n_ring >= 2 ? n_expert : std::min(g.n_slots, n_expert);
                         for (int32_t e = 0; e < n_expert; ++e) {
                             cpu_map[e] = e < n_cached ? -1 : e;
                         }
@@ -1004,9 +1035,7 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
-        if (pf_thread.joinable()) {
-            pf_thread.join();
-        }
+        reset_prefetch();
         log_stats();
         if (trace != nullptr) {
             fclose(trace);
@@ -1115,7 +1144,7 @@ struct llama_moe_cache::impl {
     }
 
     // fill buf with the cached experts of a layer, as Q8_0 if prefill_q8 is set, raw bytes otherwise
-    void prepare_layer(const std::vector<ggml_tensor *> & experts, std::vector<char> & buf, int32_t n_cached) const {
+    void prepare_layer(int32_t il, const std::vector<ggml_tensor *> & experts, std::vector<char> & buf, int32_t n_cached) const {
         const int64_t t0 = timing ? ggml_time_us() : 0;
         size_t need = 0;
         for (const ggml_tensor * w : experts) {
@@ -1133,16 +1162,23 @@ struct llama_moe_cache::impl {
             for (size_t ip = 0; ip < experts.size(); ++ip) {
                 condition_rows(experts[ip], dsts[ip], n_threads, prefill_f32, n_cached);
             }
+            if (timing) {
+                const int64_t dt = ggml_time_us() - t0;
+                t_cond_us += dt;
+                t_cond_layer[il] += dt;
+            }
         } else {
             copy_rows_parallel(experts, dsts, n_cached, n_threads);
-        }
-        if (timing) {
-            t_cond_us += ggml_time_us() - t0;
+            if (timing) {
+                const int64_t dt = ggml_time_us() - t0;
+                t_read_us += dt;
+                t_read_layer[il] += dt;
+            }
         }
     }
 
     // write the cached experts of a layer into the bank half, the bank must be CPU writable
-    void write_layer_direct(const layer & l, int32_t half, int32_t n_cached) const {
+    void write_layer_direct(int32_t il, const layer & l, int32_t half, int32_t n_cached) const {
         const int64_t t0 = timing ? ggml_time_us() : 0;
         const group & g = groups[l.ig];
         std::vector<char *> dsts;
@@ -1155,29 +1191,39 @@ struct llama_moe_cache::impl {
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                 condition_rows(l.experts[ip], dsts[ip], n_threads, prefill_f32, n_cached);
             }
+            if (timing) {
+                const int64_t dt = ggml_time_us() - t0;
+                t_cond_us += dt;
+                t_cond_layer[il] += dt;
+            }
         } else {
             copy_rows_parallel(l.experts, dsts, n_cached, n_threads);
-        }
-        if (timing) {
-            t_cond_us += ggml_time_us() - t0;
+            if (timing) {
+                const int64_t dt = ggml_time_us() - t0;
+                t_read_us += dt;
+                t_read_layer[il] += dt;
+            }
         }
     }
 
-    // upload the prepared cached experts into the bank half
-    void upload_layer(ggml_backend_t backend, const layer & l, int32_t half, int32_t n_cached) {
+    // upload the prepared cached experts into the bank slot
+    void upload_layer(int32_t il, ggml_backend_t backend, const layer & l, int32_t ring, int32_t n_cached,
+            const std::vector<char> & buf) {
         const int64_t t0 = timing ? ggml_time_us() : 0;
         size_t off = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w = l.experts[ip];
             ggml_tensor       * bank = groups[l.ig].banks[ip];
             const size_t n = (size_t) n_cached*bank_stride(w);
-            ggml_backend_tensor_set_async(backend, bank, pf_buf.data() + off,
-                    (size_t) half * w->ne[2] * bank_stride(w), n);
+            ggml_backend_tensor_set_async(backend, bank, buf.data() + off,
+                    (size_t) ring * w->ne[2] * bank_stride(w), n);
             stats_prefill.bytes += n;
             off += n;
         }
         if (timing) {
-            t_up_us += ggml_time_us() - t0;
+            const int64_t dt = ggml_time_us() - t0;
+            t_up_us += dt;
+            t_up_layer[il] += dt;
         }
     }
 
@@ -1208,24 +1254,32 @@ struct llama_moe_cache::impl {
         }
     }
 
-    // prepare the next layer while the current one computes
-    void start_prefetch(int32_t il_next) {
-        const layer & ln = layers[il_next];
-        const group & gn = groups[ln.ig];
-        const int32_t n_expert = gn.ref[0]->ne[2];
-        const int32_t n_cached = gn.pf_double ? n_expert : std::min(gn.n_slots, n_expert);
-        prefetch_layer(layers[il_next]);
-        pf_layer = il_next;
-        if (devices[gn.id].bank_cpu && gn.pf_double) {
-            const int32_t half = il_next % 2;
-            pf_thread = std::thread([this, il_next, half, n_cached] {
-                write_layer_direct(layers[il_next], half, n_cached);
+    // prepare layer il while the GPU computes an earlier one
+    void start_prefetch(int32_t il) {
+        if (il < 0 || il >= (int32_t) layers.size() || pf_prefetched[il]) {
+            return;
+        }
+        const layer & l = layers[il];
+        if (l.ig < 0 || l.slot_map_prefill == nullptr) {
+            return;
+        }
+        const group & g = groups[l.ig];
+        const int32_t n_expert = g.ref[0]->ne[2];
+        const bool    direct   = devices[g.id].bank_cpu && g.n_ring >= 2;
+        const int32_t n_cached = g.n_ring >= 2 ? n_expert : std::min(g.n_slots, n_expert);
+        prefetch_layer(l);
+        if (direct) {
+            const int32_t ring = il % g.n_ring;
+            pf_threads[il] = std::thread([this, il, ring, n_cached] {
+                write_layer_direct(il, layers[il], ring, n_cached);
             });
         } else {
-            pf_thread = std::thread([this, il_next, n_cached] {
-                prepare_layer(layers[il_next].experts, pf_buf, n_cached);
+            const size_t slot = (size_t) il % pf_bufs.size();
+            pf_threads[il] = std::thread([this, il, n_cached, slot] {
+                prepare_layer(il, layers[il].experts, pf_bufs[slot], n_cached);
             });
         }
+        pf_prefetched[il] = true;
     }
 
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
@@ -1237,43 +1291,51 @@ struct llama_moe_cache::impl {
 
             GGML_ASSERT(backend == devices[g.id].backend);
 
-            // the prefetch of this layer was started by the previous one and ran while it computed
+            // the prefetch of this layer was started by an earlier one and ran while it computed
             const int64_t t_join0 = timing ? ggml_time_us() : 0;
-            if (pf_thread.joinable()) {
-                pf_thread.join();
+            auto it_thread = pf_threads.find(il);
+            if (it_thread != pf_threads.end()) {
+                it_thread->second.join();
+                pf_threads.erase(it_thread);
             }
             if (timing) {
-                t_join_us += ggml_time_us() - t_join0;
+                const int64_t dt = ggml_time_us() - t_join0;
+                t_join_us += dt;
+                t_wait_layer[il] += dt;
             }
 
-            const int32_t half = g.pf_double ? il % 2 : 0;
             const int32_t n_expert = g.ref[0]->ne[2];
-            const int32_t n_cached = g.pf_double ? n_expert : std::min(g.n_slots, n_expert);
+            const int32_t ring     = g.n_ring >= 2 ? il % g.n_ring : 0;
+            const bool    direct   = devices[g.id].bank_cpu && g.n_ring >= 2;
+            const int32_t n_cached = g.n_ring >= 2 ? n_expert : std::min(g.n_slots, n_expert);
 
-            if (devices[g.id].bank_cpu && g.pf_double) {
-                // the prefetch wrote this half in place, no copy is needed
-                if (pf_layer != il) {
-                    write_layer_direct(l, half, n_cached);
+            if (direct) {
+                // the prefetch wrote this slot in place, no copy is needed
+                if (!pf_prefetched[il]) {
+                    write_layer_direct(il, l, ring, n_cached);
                 }
             } else {
                 // the buffer holds the cached experts, prepare it here if it was not prefetched
-                if (pf_layer != il) {
-                    prepare_layer(l.experts, pf_buf, n_cached);
+                const size_t slot = (size_t) il % pf_bufs.size();
+                if (!pf_prefetched[il]) {
+                    prepare_layer(il, l.experts, pf_bufs[slot], n_cached);
                 }
-                upload_layer(backend, l, half, n_cached);
+                upload_layer(il, backend, l, ring, n_cached, pf_bufs[slot]);
             }
             stats_prefill.misses += l.experts.size();
             evict_layer(l, n_cached);
 
-            // the identity map, e -> e (offset by the bank half)
+            // the identity map, e -> e (offset by the bank slot)
             ggml_backend_tensor_set_async(backend, dst, l.slot_map_prefill->data, 0, ggml_nbytes(l.slot_map_prefill));
 
-            // prepare the next layer while this one computes
-            pf_layer = -1;
-            const int32_t il_next = il + 1;
-            if (il_next < (int32_t) layers.size() && layers[il_next].ig >= 0 &&
-                    layers[il_next].slot_map_prefill != nullptr) {
-                start_prefetch(il_next);
+            // prepare the layers ahead while this one computes
+            const int32_t lookahead = std::max(1, g.n_ring - 1);
+            if (il == 0) {
+                for (int32_t j = 1; j <= lookahead; ++j) {
+                    start_prefetch(il + j);
+                }
+            } else {
+                start_prefetch(il + lookahead);
             }
 
             return true;
@@ -1387,6 +1449,16 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    void reset_prefetch() {
+        for (auto & [il, th] : pf_threads) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+        pf_threads.clear();
+        std::fill(pf_prefetched.begin(), pf_prefetched.end(), false);
+    }
+
     void log_stats() const {
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
@@ -1402,9 +1474,32 @@ struct llama_moe_cache::impl {
         }
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
-        if (timing && (t_cond_us + t_up_us + t_join_us) > 0) {
-            LLAMA_LOG_INFO("llama_moe_cache: prefill time: cond = %.2f ms, upload = %.2f ms, join = %.2f ms\n",
-                    (int64_t) t_cond_us/1000.0, (int64_t) t_up_us/1000.0, (int64_t) t_join_us/1000.0);
+        if (timing && (t_read_us + t_cond_us + t_up_us + t_join_us) > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: prefill time: read = %.2f ms, cond = %.2f ms, upload = %.2f ms, join = %.2f ms\n",
+                    (int64_t) t_read_us/1000.0, (int64_t) t_cond_us/1000.0, (int64_t) t_up_us/1000.0, (int64_t) t_join_us/1000.0);
+        }
+        if (timing) {
+            for (size_t il = 0; il < layers.size(); ++il) {
+                const int64_t read = t_read_layer[il];
+                const int64_t cond = t_cond_layer[il];
+                const int64_t up   = t_up_layer[il];
+                const int64_t wait = t_wait_layer[il];
+                if (read + cond + up + wait == 0) {
+                    continue;
+                }
+                LLAMA_LOG_INFO("llama_moe_cache: layer %3zu: read = %8.2f ms, cond = %8.2f ms, upload = %8.2f ms, wait = %8.2f ms\n",
+                        il, read/1000.0, cond/1000.0, up/1000.0, wait/1000.0);
+            }
+        }
+        if (timing_csv != nullptr) {
+            fprintf(timing_csv, "layer,read_ms,cond_ms,upload_ms,wait_ms\n");
+            for (size_t il = 0; il < layers.size(); ++il) {
+                fprintf(timing_csv, "%zu,%.3f,%.3f,%.3f,%.3f\n", il,
+                        t_read_layer[il]/1000.0, t_cond_layer[il]/1000.0,
+                        t_up_layer[il]/1000.0, t_wait_layer[il]/1000.0);
+            }
+            fclose(timing_csv);
+            timing_csv = nullptr;
         }
         if (stats_prefill.misses > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: prefill: %zu layer uploads, %.2f MiB uploaded\n",
@@ -1512,6 +1607,10 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+void llama_moe_cache::reset_prefetch() {
+    pimpl->reset_prefetch();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

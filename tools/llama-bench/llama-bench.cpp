@@ -28,6 +28,8 @@
 #include "llama.h"
 #include "log.h"
 
+#include "../../src/llama-ext.h"
+
 #ifdef _WIN32
 #    define WIN32_LEAN_AND_MEAN
 #    ifndef NOMINMAX
@@ -40,6 +42,20 @@
 static uint64_t get_time_ns() {
     using clock = std::chrono::high_resolution_clock;
     return std::chrono::nanoseconds(clock::now().time_since_epoch()).count();
+}
+
+static void print_memory_breakdown(llama_context * ctx) {
+    const llama_memory_breakdown mb = llama_get_memory_breakdown(ctx);
+    size_t total = 0;
+    for (const auto & [buft, data] : mb) {
+        fprintf(stderr, "llama-bench: memory: %-24s model = %8.2f MiB, context = %8.2f MiB, compute = %8.2f MiB\n",
+                ggml_backend_buft_name(buft),
+                data.model/1024.0/1024.0,
+                data.context/1024.0/1024.0,
+                data.compute/1024.0/1024.0);
+        total += data.total();
+    }
+    fprintf(stderr, "llama-bench: memory: total = %.2f MiB\n", total/1024.0/1024.0);
 }
 
 static bool tensor_buft_override_equal(const llama_model_tensor_buft_override& a, const llama_model_tensor_buft_override& b) {
@@ -2437,6 +2453,8 @@ int llama_bench(int argc, char ** argv) {
             llama_model_free(lmodel);
             return 1;
         }
+
+        print_memory_breakdown(ctx);
 
         test t(inst, lmodel, ctx);
         if (resize) {

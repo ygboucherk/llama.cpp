@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-stream.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1717,6 +1718,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    stream_cache     (params.stream_cache),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -1728,6 +1730,9 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
+        if (stream_cache != nullptr) {
+            stream_cache->begin_graph();
+        }
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
@@ -1810,9 +1815,31 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
+    // a streamed weight reads the bank view, but the Hadamard map, LoRA and scale still use the original
+    ggml_tensor * w_mm = w;
+    ggml_backend_t stream_backend = nullptr;
+    int32_t stream_layer = -1;
+    if (stream_cache != nullptr) {
+        stream_layer = stream_cache->layer_of(w);
+        if (stream_layer >= 0) {
+            w_mm = stream_cache->get(w);
+            stream_backend = stream_cache->backend();
+        }
+    }
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+    ggml_tensor * res = ggml_mul_mat(ctx0, w_mm, cur_mm);
+    if (stream_backend != nullptr && !ggml_backend_supports_op(stream_backend, res)) {
+        // the backend cannot consume the raw bank, keep the host weight
+        w_mm = w;
+        res = ggml_mul_mat(ctx0, w_mm, cur_mm);
+        stream_backend = nullptr;
+    }
+    if (stream_backend != nullptr) {
+        stream_cache->build_ticket(*this, stream_layer);
+        ggml_backend_sched_set_tensor_backend(sched, w_mm, stream_backend);
+        ggml_backend_sched_set_tensor_backend(sched, res, stream_backend);
+    }
 
     prec_policy.apply(res);
 

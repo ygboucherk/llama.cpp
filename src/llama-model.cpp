@@ -2611,6 +2611,16 @@ bool llama_model::has_mmap() const {
     return !pimpl->mappings.empty();
 }
 
+std::vector<ggml_tensor *> llama_model::tensors() const {
+    std::vector<ggml_tensor *> res;
+    for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+            res.push_back(t);
+        }
+    }
+    return res;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {

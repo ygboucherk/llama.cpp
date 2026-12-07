@@ -1026,6 +1026,9 @@ struct llama_model {
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // all tensors of the model, in no particular order
+    std::vector<ggml_tensor *> tensors() const;
+
     // total number of parameters in the model
     uint64_t n_elements() const;
 
