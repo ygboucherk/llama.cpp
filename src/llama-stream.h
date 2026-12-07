@@ -30,7 +30,7 @@ public:
     // the GPU backend that owns the bank, nullptr if the cache is disabled
     ggml_backend_t backend() const;
 
-    // add the start-of-layer ticket, once per layer
+    // add the start-of-use ticket, once per layer use
     void build_ticket(const llm_graph_context & g, int32_t il) const;
 
     // scheduler copy callback

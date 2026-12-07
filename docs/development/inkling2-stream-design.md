@@ -128,10 +128,18 @@ Findings:
 - The looped `inkling2_loop` graph needs one ticket per layer use, not one per
   layer. The old per-layer ticket reused the same host tensor when a block was
   revisited, so the scheduler did not refill the bank after the slot had been
-  overwritten. Prefetch is disabled for that arch because `il + lookahead` is
-  not the next graph layer.
+  overwritten.
+- The ring is keyed by graph use, not by block. The graph records the layer of
+  every streamed use at build time, slot = use % n_slots, and use u + depth is
+  prefetched into slot (u + depth) % n_slots. This keeps prefetch for
+  `inkling2_loop`; the old block-index schedule assumed `il + depth` was the
+  next layer, which a looped graph does not guarantee.
 - With the loop fix, the 2 KB PPL is 2539 (stream) vs 2596 (no stream), within
   the slice noise. Before the fix the stream PPL was 200058.
+- With use-index prefetch, the 8 KB PPL is 2461 at depth 2, 2279 at depth 1 and
+  2415 with streaming disabled; the spread is slice noise. Prefetch stays on
+  unconditionally. The slice pp128 timing is neutral, and the full model is the
+  target; the schedule is not gated on these numbers.
 - The tiled IQ1_S/Q2_0 dense prefill kernel is enabled by
   `GGML_SYCL_MMVQ_IQ_TILED` (default 1) for 9-64 columns. It improved pp64
   from 7.95 to 10.77 t/s on the full model and was neutral to slightly slower
