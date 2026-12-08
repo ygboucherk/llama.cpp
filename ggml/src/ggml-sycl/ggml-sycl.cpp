@@ -6513,6 +6513,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
                 case GGML_GLU_OP_GEGLU_QUICK:
                     ggml_sycl_geglu_quick(ctx, dst);
                     break;
+                case GGML_GLU_OP_SITU:
+                    ggml_sycl_situ(ctx, dst);
+                    break;
                 default:
                     return false;
             }
@@ -6546,6 +6549,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             break;
         case GGML_OP_L2_NORM:
             ggml_sycl_l2_norm(ctx, dst);
+            break;
+        case GGML_OP_L2_CLIP:
+            ggml_sycl_op_l2_clip(ctx, dst);
             break;
         case GGML_OP_MUL_MAT:
             if (dst->src[0]->ne[3] != dst->src[1]->ne[3]) {
@@ -7647,6 +7653,20 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                     return false;
             }
         case GGML_OP_GLU:
+            if (ggml_get_glu_op(op) == GGML_GLU_OP_SITU) {
+                if (op->src[1] == nullptr ||
+                    op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                if (!ggml_is_contiguous_1(op->src[0]) || !ggml_is_contiguous_1(op->src[1]) ||
+                    !ggml_is_contiguous(op)) {
+                    return false;
+                }
+                // f32 for the general case, Q8_0 for the model's fused down projection
+                return op->type == GGML_TYPE_F32 ||
+                      (op->type == GGML_TYPE_Q8_0 && op->ne[0] % QK8_0 == 0 &&
+                       ggml_nelements(op) < ((int64_t) 1 << 31));
+            }
             switch (ggml_get_glu_op(op)) {
                 case GGML_GLU_OP_REGLU:
                 case GGML_GLU_OP_GEGLU:
@@ -7917,6 +7937,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_L2_NORM:
         case GGML_OP_GROUP_NORM:
             return true;
+        case GGML_OP_L2_CLIP:
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                   ggml_are_same_shape(op->src[0], op);
         case GGML_OP_RMS_NORM:
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
         case GGML_OP_RMS_NORM_BACK:

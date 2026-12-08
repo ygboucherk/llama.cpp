@@ -2,6 +2,7 @@
 #include "ggml-sycl/presets.hpp"
 #include "ggml.h"
 #include "element_wise.hpp"
+#include "cpy.hpp"
 
 #define SYCL_GLOBAL_ID_LOOP(K, ITEM) \
     for (auto i = ITEM.get_global_id(0); i < (size_t)K; i += ITEM.get_global_range(0))
@@ -1011,6 +1012,142 @@ static inline void ggml_sycl_op_swiglu(ggml_backend_sycl_context & ctx, ggml_ten
     });
 }
 
+// situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
+// beta and lb are stored in op_params[2] and op_params[3]
+template<typename T>
+static void situ_op_flat_kernel(const T * x, const T * g, T * dst, const uint64_t k, const float beta, const float lb,
+                                const sycl::nd_item<1> & item_ct1) {
+    SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
+        const float gate = (float) x[i];
+        const float up   = (float) g[i];
+        const float act  = beta * sycl::tanh(gate / beta) / (1.0f + sycl::exp(-gate));
+        const float aup  = lb > 0.0f ? lb * sycl::tanh(up / lb) : 0.0f;
+        dst[i] = (T) (act * aup);
+    }
+}
+
+template<typename T>
+static void situ_op_generic_kernel(
+        const T * x,
+        const T * g,
+        T * dst,
+        const uint64_t k,
+        const sycl::uint3 n_fd,
+        const uint64_t o0,
+        const uint64_t o1,
+        const float beta,
+        const float lb,
+        const sycl::nd_item<1> & item_ct1) {
+    SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
+        const sycl::uint2 rc = fast_div_modulo((uint32_t) i, n_fd);
+        const int64_t j0 = rc.x() * o0 + rc.y();
+        const int64_t j1 = o0 == o1 ? j0 : rc.x() * o1 + rc.y();
+        const float gate = (float) x[j0];
+        const float up   = (float) g[j1];
+        const float act  = beta * sycl::tanh(gate / beta) / (1.0f + sycl::exp(-gate));
+        const float aup  = lb > 0.0f ? lb * sycl::tanh(up / lb) : 0.0f;
+        dst[i] = (T) (act * aup);
+    }
+}
+
+static void situ_q8_0_kernel(const float * x, block_q8_0 * dst, const uint64_t n_blocks, const sycl::nd_item<1> & item_ct1) {
+    SYCL_GLOBAL_ID_LOOP(n_blocks, item_ct1) {
+        cpy_blck_f32_q8_0((const char *) (x + i*QK8_0), (char *) (dst + i));
+    }
+}
+
+static void ggml_sycl_op_situ_f32(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const float beta = ggml_get_op_params_f32(dst, 2);
+    const float lb   = ggml_get_op_params_f32(dst, 3);
+
+    ggml_sycl_detail::dispatch_ggml_sycl_op_fused_glu(ctx, dst,
+        [beta, lb](const auto * x_ptr, const auto * g_ptr, auto * dst_ptr, uint64_t k, uint64_t n, uint64_t o0, uint64_t o1, queue_ptr main_stream) {
+
+            const uint32_t num_blocks = (uint32_t) ceil_div(k, SYCL_GLU_BLOCK_SIZE);
+            const sycl::nd_range<1> launch_range(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
+                                                 sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
+
+            if (o0 == n && o1 == n) {
+                main_stream->parallel_for(launch_range,
+                    [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        situ_op_flat_kernel(x_ptr, g_ptr, dst_ptr, k, beta, lb, item_ct1);
+                    });
+            } else {
+                const sycl::uint3 n_fd = init_fastdiv_values((uint32_t) n);
+                main_stream->parallel_for(launch_range,
+                    [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        situ_op_generic_kernel(x_ptr, g_ptr, dst_ptr, k, n_fd, o0, o1, beta, lb, item_ct1);
+                    });
+            }
+        });
+}
+
+// the model quantises the activation to Q8_0 here, so the down projection can consume it directly
+static void ggml_sycl_op_situ_q8_0(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_ASSERT(src1 != nullptr);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->ne[0] % QK8_0 == 0);
+    GGML_ASSERT(ggml_is_contiguous_1(src0) && ggml_is_contiguous_1(src1));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(ggml_nelements(dst) < ((int64_t) 1 << 31));
+
+    const float beta = ggml_get_op_params_f32(dst, 2);
+    const float lb   = ggml_get_op_params_f32(dst, 3);
+
+    const int64_t nc = src0->ne[0];
+    const int64_t k  = ggml_nelements(src0);
+    const int64_t o0 = src0->nb[1] / sizeof(float);
+    const int64_t o1 = src1->nb[1] / sizeof(float);
+
+    GGML_ASSERT(dst->ne[0] == nc && ggml_nrows(dst) == ggml_nrows(src0));
+
+    dpct::queue_ptr stream = ctx.stream();
+
+    const float * x  = (const float *) src0->data;
+    const float * g  = (const float *) src1->data;
+    block_q8_0 * yd  = (block_q8_0 *) dst->data;
+
+    ggml_sycl_pool_alloc<float> tmp_alloc(ctx.pool(), (size_t) k);
+    float * tmp = tmp_alloc.get();
+
+    const uint32_t num_blocks = (uint32_t) ceil_div(k, SYCL_GLU_BLOCK_SIZE);
+    const sycl::nd_range<1> launch_range(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
+                                         sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
+    if (o0 == nc && o1 == nc) {
+        stream->parallel_for(launch_range,
+            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                situ_op_flat_kernel(x, g, tmp, k, beta, lb, item_ct1);
+            });
+    } else {
+        const sycl::uint3 n_fd = init_fastdiv_values((uint32_t) nc);
+        stream->parallel_for(launch_range,
+            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                situ_op_generic_kernel(x, g, tmp, k, n_fd, o0, o1, beta, lb, item_ct1);
+            });
+    }
+
+    const int64_t n_blocks = k / QK8_0;
+    const uint32_t num_blocks_q8 = (uint32_t) ceil_div(n_blocks, SYCL_GLU_BLOCK_SIZE);
+    const sycl::nd_range<1> q8_range(num_blocks_q8 * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
+                                     sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
+    stream->parallel_for(q8_range,
+        [=](sycl::nd_item<1> item_ct1) {
+            situ_q8_0_kernel(tmp, yd, n_blocks, item_ct1);
+        });
+}
+
+static inline void ggml_sycl_op_situ(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    if (dst->type == GGML_TYPE_Q8_0) {
+        ggml_sycl_op_situ_q8_0(ctx, dst);
+        return;
+    }
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    ggml_sycl_op_situ_f32(ctx, dst);
+}
+
 // Hands `launch` the functor for the unary op of a fused unary chain. Anything else
 // ggml_sycl_can_fuse() has already declined, so the default is a dispatcher bug.
 template<typename F>
@@ -1452,6 +1589,11 @@ void ggml_sycl_reglu(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 void ggml_sycl_swiglu(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_swiglu(ctx, dst);
+}
+
+void ggml_sycl_situ(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
+    ggml_sycl_op_situ(ctx, dst);
 }
 
 void ggml_sycl_swiglu_oai(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {

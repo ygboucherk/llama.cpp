@@ -2243,6 +2243,29 @@ struct test_unary : public test_case {
 
 };
 
+// GGML_OP_L2_CLIP
+struct test_l2_clip : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float tau;
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, tau);
+    }
+
+    test_l2_clip(std::array<int64_t, 4> ne = {128, 2, 2, 2}, float tau = 1.0f)
+        : ne(ne), tau(tau) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = ggml_l2_clip(ctx, a, tau, 1e-6f);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_GLU
 struct test_glu : public test_case {
     const ggml_glu_op op;
@@ -2315,6 +2338,10 @@ struct test_glu_split : public test_case {
         if (op == GGML_GLU_OP_GEGLU_QUICK && type == GGML_TYPE_F32 && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
             return 1e-10;
         }
+        // the tanh approximations differ between the CPU vector code and the device
+        if (op == GGML_GLU_OP_SITU) {
+            return 1e-5;
+        }
         return test_case::max_nmse_err(backend);
     }
 
@@ -2352,7 +2379,9 @@ struct test_glu_split : public test_case {
             ggml_set_name(b, "b");
         }
 
-        ggml_tensor * out = ggml_glu_split(ctx, a, b, op);
+        ggml_tensor * out = op == GGML_GLU_OP_SITU
+            ? ggml_situ_split(ctx, a, b, 4.0f, 25.0f)
+            : ggml_glu_split(ctx, a, b, op);
         ggml_set_name(out, "out");
 
         return out;
@@ -2363,6 +2392,37 @@ struct test_glu_split : public test_case {
             // test extended range of values to check for NaNs in GELU
             init_tensor_uniform(t, -150.f, 150.f);
         }
+    }
+};
+
+// SiTU with a Q8_0 activation, as the inkling2 moe path uses it before the down projection
+struct test_situ_q8_0 : public test_case {
+    const std::array<int64_t, 3> ne_a;
+
+    std::string vars() override {
+        return VARS_TO_STR1(ne_a);
+    }
+
+    double max_nmse_err() override {
+        // both sides quantise to q8_0, so only the activation rounding differs
+        return 1e-4;
+    }
+
+    test_situ_q8_0(std::array<int64_t, 3> ne_a = {128, 2, 2}) : ne_a(ne_a) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne_a[0], ne_a[1], ne_a[2]);
+        ggml_set_param(a);
+        ggml_set_name(a, "gate");
+
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne_a[0], ne_a[1], ne_a[2]);
+        ggml_set_param(b);
+        ggml_set_name(b, "up");
+
+        ggml_tensor * out = ggml_situ_split_q8_0(ctx, a, b, 4.0f, 25.0f);
+        ggml_set_name(out, "out");
+
+        return out;
     }
 };
 
@@ -11217,6 +11277,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 if (op == GGML_GLU_OP_SWIGLU_OAI || op == GGML_GLU_OP_SWIGLU_CLAMP) {
                     continue;
                 }
+                if (op == GGML_GLU_OP_SITU) {
+                    // SITU needs the split form and real beta/lb, and only has an f32 kernel
+                    if (type == GGML_TYPE_F32) {
+                        test_cases.emplace_back(new test_glu_split((ggml_glu_op) op, type, { 128, 2, 2, 2 }, v));
+                        test_cases.emplace_back(new test_glu_split((ggml_glu_op) op, type, { 5, 7, 11, 13 }, v));
+                    }
+                    continue;
+                }
 
                 for (bool swapped : {false, true}) {
                     test_cases.emplace_back(new test_glu((ggml_glu_op) op, type, { 128, 2, 2, 2 }, v, swapped));
@@ -11228,6 +11296,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    test_cases.emplace_back(new test_situ_q8_0({ 128, 2, 2 }));
+    test_cases.emplace_back(new test_situ_q8_0({ 256, 3, 5 }));
+
+    test_cases.emplace_back(new test_l2_clip({ 128, 2, 2, 2 }));
+    test_cases.emplace_back(new test_l2_clip({ 5, 7, 11, 13 }));
+    test_cases.emplace_back(new test_l2_clip({ 1024, 1, 2, 2 }));
+    test_cases.emplace_back(new test_l2_clip({ 2304, 1, 4, 8 }, 0.1f));
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         for (int v : {0, 1}) {
