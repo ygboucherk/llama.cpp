@@ -1822,6 +1822,10 @@ ggml_tensor * llm_graph_context::build_stream_weight(
     if (w_mm == nullptr) {
         return w;
     }
+    if (w_mm != w) {
+        // the verifier and other checks only know the host weight
+        res->get_stream_use().view_src[w_mm] = w;
+    }
     backend = stream_cache->backend();
     return w_mm;
 }

@@ -500,7 +500,8 @@ private:
     bool graph_reuse_disable = false;
 
     // true after the prism.hadamard coverage check passes on a reserved graph
-    bool hadamard_verified = false;
+    bool hadamard_verified        = false; // the host-weight path was checked
+    bool hadamard_verified_stream = false; // a graph with bank views was checked
 
     // perf
     mutable int64_t t_start_us  = 0;

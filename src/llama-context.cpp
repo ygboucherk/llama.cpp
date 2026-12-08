@@ -32,12 +32,19 @@
 static void llama_verify_hadamard_graph(
         ggml_cgraph * gf,
         const llama_hadamard_rotations & rotations,
-        const llama_hadamard_rotations & inverses) {
+        const llama_hadamard_rotations & inverses,
+        const std::map<const ggml_tensor *, const ggml_tensor *> & view_src) {
     auto unwrap = [](const ggml_tensor * t) {
         while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) {
             t = t->src[0];
         }
         return t;
+    };
+
+    // a streamed weight reads a bank view, but the rotations are keyed by the host weight
+    auto host_weight = [&view_src](const ggml_tensor * t) {
+        const auto it = view_src.find(t);
+        return it != view_src.end() ? it->second : t;
     };
 
     std::map<const ggml_tensor *, bool> lookups; // get_rows results of latent tables
@@ -62,11 +69,12 @@ static void llama_verify_hadamard_graph(
             continue;
         }
 
-        const auto it = rotations.find(node->src[0]);
+        const ggml_tensor * w = host_weight(node->src[0]);
+        const auto it = rotations.find(w);
         if (it == rotations.end()) {
-            if (inverses.count(node->src[0])) {
+            if (inverses.count(w)) {
                 throw std::runtime_error(format(
-                    "Hadamard-latent table '%s' is used as a head without a forward transform", node->src[0]->name));
+                    "Hadamard-latent table '%s' is used as a head without a forward transform", w->name));
             }
             continue;
         }
@@ -78,7 +86,7 @@ static void llama_verify_hadamard_graph(
             throw std::runtime_error(format(
                 "Hadamard-folded weight '%s' is consumed without its activation transform; "
                 "this graph's matmul path does not support prism.hadamard folding",
-                node->src[0]->name));
+                w->name));
         }
     }
 
@@ -3051,9 +3059,15 @@ ggml_cgraph * llama_context::graph_reserve(
     auto * gf = model.build_graph(gparams);
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
-    if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
-        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv);
+    // a graph that uses the ring is also checked, so the bank views are mapped back to their host weights
+    const bool has_stream = !res->get_stream_use().view_src.empty();
+    if (gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty()) &&
+            (!hadamard_verified || (stream_cache && has_stream && !hadamard_verified_stream))) {
+        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, res->get_stream_use().view_src);
         hadamard_verified = true;
+        if (has_stream || stream_cache == nullptr) {
+            hadamard_verified_stream = true;
+        }
     }
 
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
