@@ -1,5 +1,29 @@
 # llama.cpp
 
+## SYCL streaming benchmarks
+
+Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
+whole-layer ring (dense + experts), depth 2 (3 slots, 1221.60 MiB
+`SYCL0_shared`), build `34caa1cb4`:
+
+```sh
+source /opt/intel/oneapi/setvars.sh
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p <N> -n 0 -ngl 99 --stream-weights 1 -nopo 1 -r 1
+```
+
+| test | t/s | total memory |
+|---|---:|---:|
+| pp128 | 4.60 | 8897 MiB |
+| pp256 | 7.63 | 9122 MiB |
+| pp512 | 11.30 | 9672 MiB |
+| pp1024 | 13.61 | 10857 MiB |
+
+The ring is 1221.60 MiB in every run; the total grows with the compute
+buffers. The host has 7.5 GiB of RAM and the model is mmap-backed, so these runs
+are swap-bound. Treat the numbers as a lower bound, not a clean throughput
+measurement.
+
 ## Build (CPU, icx/icpx)
 
 This is the build used for the CPU runs in this repo: Intel oneAPI `icpx`, native ISA, OpenMP on.
