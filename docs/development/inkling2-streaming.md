@@ -120,6 +120,7 @@ LLAMA_STREAM_CACHE_MIB=<n>       dense stream bank budget, default 128, 0 disabl
 LLAMA_STREAM_CACHE_DEPTH=<n>     dense layers prefetched ahead, default 2
 GGML_SYCL_MMVQ_IQ_TILED=1        tiled IQ1_S/Q2_0 dense prefill, 9-64 columns
 GGML_SYCL_XMX_GATHER_TYPES=<mask>  Q2_0/NVFP4 grouped GEMM opt-in (bits 15/16, default off)
+GGML_SYCL_MMID_CHECK=1           compare grouped and per-expert MMID outputs
 -fa on                           force flash attention (row lists are gathered)
 LLAMA_MOE_CACHE_TIMING_CSV=<path>  per-layer timing CSV
 ```
@@ -130,9 +131,12 @@ smaller than Q8_0 and avoid CPU conditioning. Q8_0 is available with
 Q8_0 converter (scalar and AVX2), so it skips the F32 intermediate. F32 is
 about 4x larger than Q8_0.
 
-The Q2_0/NVFP4 grouped GEMM is opt-in. The real-model bank view still gives
-wrong output, so the default `GGML_SYCL_XMX_GATHER_TYPES` mask keeps the
-per-expert fallback.
+The Q2_0/NVFP4 grouped GEMM is F32-activation only. The real model uses Q8_0
+expert activations (`GGML_PREC_Q8`), so the grouped path is skipped and the
+per-expert fallback runs. The Q2_0/NVFP4 gather bits stay off by default; with
+them on, a Q2_0 x Q8_0 path is selected and is numerically wrong. Supporting
+Q8_0 B in the grouped GEMM is the next step to remove the host ids round trip
+on the real model.
 
 ## Flash attention
 

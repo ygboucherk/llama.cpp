@@ -156,9 +156,12 @@ Findings:
 - Flash attention now gathers the K/V rows named by
   `ggml_flash_attn_ext_rows`; `-fa on` works on the looped model. The automatic
   probe still disables FA, and its speedup is not measured.
-- Q2_0 and NVFP4 have fused-GEMM A-stages, but the grouped path is opt-in
-  (`GGML_SYCL_XMX_GATHER_TYPES` bits 15/16). The real-model bank view still
-  gives wrong output, so the default mask keeps the fallback path.
+- Q2_0 and NVFP4 have fused-GEMM A-stages, but the grouped path is F32-only.
+  The real model uses Q8_0 expert activations, so the grouped path is skipped;
+  the Q2_0/NVFP4 gather bits also select a wrong Q2_0 x Q8_0 path. The default
+  mask keeps them off. Q8_0 B support is the next step.
+- `GGML_SYCL_MMID_CHECK=1` compares the grouped and per-expert outputs on the
+  same bank data and logs the first divergence.
 
 ## 1. Why generalize
 

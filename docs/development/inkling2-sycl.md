@@ -421,7 +421,8 @@ The current defaults differ from this historical measurement:
 - the Q8_0 reference path fuses Q2_0 dequant with Q8_0 quantization (scalar
   and AVX2)
 - the tiled MMVQ kernels were fixed to count each dot once
-- Q2_0/NVFP4 fused-GEMM A-stages exist, but the grouped path is opt-in
+- Q2_0/NVFP4 fused-GEMM A-stages exist; the grouped path is F32-only, and the
+  real model's Q8_0 expert activations skip it. Q8_0 B support is next.
 - FA row lists are gathered; use `-fa on`
 
 See `inkling2-streaming.md` for the current controls.
