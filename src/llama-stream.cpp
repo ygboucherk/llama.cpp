@@ -2,6 +2,7 @@
 
 #include "llama-graph.h"
 #include "llama-impl.h"
+#include "llama-mmap.h"
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -79,6 +81,7 @@ struct llama_stream_cache::impl {
 
     int32_t n_slots = 1;
     int32_t n_layer = 0;
+    int32_t n_fill_threads = 2; // threads that split one layer fill; env: LLAMA_STREAM_FILL_THREADS
 
     ggml_backend_t             backend = nullptr;
     ggml_backend_buffer_type_t buft    = nullptr;
@@ -102,6 +105,9 @@ struct llama_stream_cache::impl {
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends,
             const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, int depth) :
             n_layer((int32_t) model.layers.size()) {
+        if (const char * env = getenv("LLAMA_STREAM_FILL_THREADS")) {
+            n_fill_threads = std::max(1, std::min(8, atoi(env)));
+        }
         if (no_alloc) {
             LLAMA_LOG_WARN("%s: stream cache is disabled with no_alloc\n", __func__);
             return;
@@ -287,20 +293,53 @@ struct llama_stream_cache::impl {
 
         slot_layer.assign(n_slots, -1);
 
-        LLAMA_LOG_INFO("%s: %s, %zu layers, %zu tensors, %d slots, %.2f MiB bank\n", __func__,
-                ggml_backend_buft_name(buft), by_layer.size(), n_tensors, n_slots, buf_size/1024.0/1024.0);
+        LLAMA_LOG_INFO("%s: %s, %zu layers, %zu tensors, %d slots, %d fill threads, %.2f MiB bank\n", __func__,
+                ggml_backend_buft_name(buft), by_layer.size(), n_tensors, n_slots, n_fill_threads, buf_size/1024.0/1024.0);
     }
 
     ~impl() {
         reset_prefetch();
     }
 
+    // start kernel readahead of the layer source before the copy
+    void prefetch_layer(int32_t il) const {
+        const layer & l = layers[il];
+        llama_memory_ranges mr;
+        mr.reserve(l.src.size());
+        for (const ggml_tensor * t : l.src) {
+            mr.push_back({ t->data, ggml_nbytes(t) });
+        }
+        llama_prefetch(std::move(mr));
+    }
+
     // fill the whole slot: dense tensors and all experts of the layer
     void fill_layer(int32_t il, int32_t slot) const {
         const layer & l = layers[il];
-        for (size_t ip = 0; ip < l.src.size(); ++ip) {
-            ggml_tensor * dst = l.view[(size_t) slot*l.src.size() + ip];
-            memcpy(dst->data, l.src[ip]->data, ggml_nbytes(l.src[ip]));
+        const size_t n = l.src.size();
+        auto copy_range = [&](size_t ip0, size_t ip1) {
+            for (size_t ip = ip0; ip < ip1; ++ip) {
+                ggml_tensor * dst = l.view[(size_t) slot*n + ip];
+                memcpy(dst->data, l.src[ip]->data, ggml_nbytes(l.src[ip]));
+            }
+        };
+        const size_t n_workers = std::min<size_t>(n_fill_threads, n);
+        if (n_workers <= 1) {
+            copy_range(0, n);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(n_workers - 1);
+            const size_t chunk = (n + n_workers - 1) / n_workers;
+            for (size_t w = 1; w < n_workers; ++w) {
+                const size_t ip0 = std::min(n, w*chunk);
+                const size_t ip1 = std::min(n, (w+1)*chunk);
+                if (ip0 < ip1) {
+                    workers.emplace_back(copy_range, ip0, ip1);
+                }
+            }
+            copy_range(0, std::min(n, chunk));
+            for (auto & t : workers) {
+                t.join();
+            }
         }
         slot_layer[slot] = il;
     }
@@ -315,6 +354,7 @@ struct llama_stream_cache::impl {
         if (pf_threads.count(slot) != 0 || slot_layer[slot] == il) {
             return;
         }
+        prefetch_layer(il);
         pf_threads[slot] = std::thread([this, il, slot] { fill_layer(il, slot); });
     }
 
@@ -393,6 +433,7 @@ struct llama_stream_cache::impl {
             pf_threads.erase(th);
         }
         if (slot_layer[slot] != use.layer[u]) {
+            prefetch_layer(use.layer[u]);
             fill_layer(use.layer[u], slot);
         }
 

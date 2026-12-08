@@ -114,12 +114,17 @@ Relevant controls:
 --no-stream-weights          load the weights normally
 LLAMA_STREAM_CACHE_MIB=<n>   cap on the whole-layer ring, unset = depth only, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n> layers prefetched ahead, default 2
+LLAMA_STREAM_FILL_THREADS=<n> split one layer fill across n threads, default 2
 LLAMA_PINNED_BUDGET_MIB=<n>  total pinned budget, caps the ring
 GGML_SYCL_MMVQ_IQ_TILED=1    tiled IQ1_S/Q2_0 dense prefill, 9-64 columns
 GGML_SYCL_XMX_GATHER_TYPES=<mask>  Q2_0/NVFP4 grouped GEMM opt-in (bits 15/16, default off)
 GGML_SYCL_MMID_CHECK=1       compare grouped and per-expert MMID outputs
 -fa on                       force flash attention (row lists are gathered)
 ```
+
+`LLAMA_STREAM_FILL_THREADS` splits one layer fill across threads, default 2.
+The source layer is read ahead before the copy, which pulls it into page cache
+without changing the pinned ring.
 
 The ring stores raw host bytes. There is no CPU conditioning and no Q8_0 or F32
 bank mode.
