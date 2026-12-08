@@ -4487,7 +4487,7 @@ llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
-        /*.moe_cache_size              =*/ 1024ull * 1024 * 1024,
+        /*.moe_cache_size              =*/ 2880ull * 1024 * 1024,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,

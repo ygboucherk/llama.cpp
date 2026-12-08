@@ -417,7 +417,7 @@ static const cmd_params cmd_params_defaults = {
     /* poll                 */ { 50 },
     /* n_gpu_layers         */ { -1 },
     /* n_cpu_moe            */ { 0 },
-    /* moe_cache_mib        */ { 1024 },
+    /* moe_cache_mib        */ { 2880 },
     /* split_mode           */ { LLAMA_SPLIT_MODE_LAYER },
     /* load_mode            */ { LLAMA_LOAD_MODE_MMAP },
     /* lazy_mode            */ { LLAMA_LAZY_MODE_AUTO },

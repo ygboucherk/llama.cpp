@@ -167,10 +167,9 @@ dynamic.
 The chosen path is raw for all streamed weights. The bank type equals the
 source type, so the graph sees the same type and only the data pointer
 changes. This removes CPU conditioning entirely: the producer is a plain
-copy, and the GPU pays the dequant. The dense ring uses this path. The expert
-ring currently defaults to Q8_0 because the raw expert path is wrong for the
-looped model; raw is opt-in with `LLAMA_MOE_CACHE_PREFILL_RAW=1` until that is
-fixed.
+copy, and the GPU pays the dequant. Both the dense ring and the expert ring use
+this path. The expert bank reserves two whole layers per group when the budget
+allows, so the prefill ring is depth 2.
 
 ## 2. What already exists
 

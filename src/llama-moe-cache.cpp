@@ -760,8 +760,8 @@ struct llama_moe_cache::impl {
         };
         prefill    = env_flag("LLAMA_MOE_CACHE_PREFILL", true);
         max_batch  = prefill ? 1 : 32;
-        // Q8_0 is the safe prefill bank; raw host bytes are opt-in until the loop path is fixed
-        const bool prefill_raw = prefill && env_flag("LLAMA_MOE_CACHE_PREFILL_RAW", false);
+        // raw host bytes are the default; LLAMA_MOE_CACHE_PREFILL_RAW=0 selects Q8_0
+        const bool prefill_raw = prefill && env_flag("LLAMA_MOE_CACHE_PREFILL_RAW", true);
         prefill_f32 = prefill && !prefill_raw && env_flag("LLAMA_MOE_CACHE_PREFILL_F32", false);
         prefill_q8  = prefill && !prefill_raw && !prefill_f32;
         use_mmap    = model.has_mmap();
@@ -921,16 +921,38 @@ struct llama_moe_cache::impl {
             }
         };
 
+        // reserve two whole layers per group when the budget allows, so every group
+        // has a depth-2 ring; the rest of the budget is split proportionally
+        const int32_t ring_layers = 2;
+        std::vector<size_t> ring_min(groups.size(), 0);
+        size_t ring_need = 0;
+        if (prefill) {
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                ring_min[ig] = alloc_size(groups[ig], ring_layers * groups[ig].ref[0]->ne[2]);
+                ring_need += ring_min[ig];
+            }
+        }
+        const bool ring_fits = prefill && ring_need <= size;
+        if (ring_fits) {
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                groups[ig].n_slots = ring_layers * groups[ig].ref[0]->ne[2];
+            }
+        }
+
         // pass 1: give each group its share of the budget
-        for (group & g : groups) {
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
             const device & d = devices[g.id];
-            grow_slots(g, (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes));
+            const size_t budget = ring_fits
+                ? ring_min[ig] + (size_t) ((double) (size - ring_need)*d.split/split_sum*g.host_bytes/d.host_bytes)
+                : (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+            grow_slots(g, budget);
             if (g.n_slots < min_slots) {
                 g.n_slots = 0;
             }
         }
         // pass 2: a group that cannot hold even one layer never uses its share, give it to the ones that can
-        if (prefill) {
+        if (prefill && !ring_fits) {
             for (size_t id = 0; id < devices.size(); ++id) {
                 size_t host_ok = 0;
                 for (const group & g : groups) {
