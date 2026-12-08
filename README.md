@@ -54,7 +54,7 @@ export LD_LIBRARY_PATH=/opt/intel/oneapi/compiler/<version>/lib:$LD_LIBRARY_PATH
 Run a prompt:
 
 ```sh
-./build-cpu-icx/bin/llama-cli -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p "What is the capital of France?" -n 48 -t 10 -ngl 0 -c 1024 -st
+./build-cpu-icx/bin/llama-cli -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p "What is the capital of France?" --jinja -n 48 -t 10 -ngl 0 -c 1024 -st
 ```
 
 Run the CPU prefill benchmark:
@@ -65,6 +65,7 @@ Run the CPU prefill benchmark:
 
 Notes:
 
+- `--jinja` is required for chat prompts: the model's template uses its own message tokens, which the built-in template parser does not support.
 - The default thread count is the number of physical cores, not the logical CPU count: 10 on this 2 P + 8 E CPU, not 12. An SMT sibling adds little to these quantized GEMM kernels (both threads share the same vector units) and slows its sibling down. Measured pp512 with the IQ1_S model: `-t 10` about 27 t/s, `-t 12` about 22 t/s. Pass `-t 12` to override.
 - The default ubatch size is 1024. A larger ubatch gives each MoE expert more activation rows, which amortizes the weight unpack over more tokens: pp1024 measured about 27 t/s at `-ub 1024` vs about 22 t/s at `-ub 512`. Pass `-ub 512` to override.
 - `-DGGML_OPENMP=OFF` switches from the OpenMP runtime to the internal threadpool, which enables `--poll`, `--prio` and per-thread affinity.

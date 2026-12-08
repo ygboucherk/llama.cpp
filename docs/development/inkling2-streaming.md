@@ -2,7 +2,7 @@
 
 This note covers the CPU-prefetch / GPU-compute path for Inkling 2 on the
 Alder Lake GT2 iGPU (Iris Xe, 80 EU). It describes the current defaults, the
-MoE cache behavior, page-cache handling, the Vulkan q8_0 fix, and the measured
+ring behavior, page-cache handling, the Vulkan q8_0 fix, and the measured
 results.
 
 ## Backend choice
@@ -239,6 +239,16 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 `--stream-weights` is a load-time mode. The ring is used when `n_tokens > 1`;
 decode reads the host weights. `llama-bench` takes `<0|1>`; `llama-cli` and
 `llama-server` use the bare flag.
+
+For a chat prompt, pass `--jinja`. The Inkling 2 template uses its own
+`<|message_user|>` / `<|message_model|>` tokens, which the built-in template
+parser does not support:
+
+```sh
+build-sycl/bin/llama-completion -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p "What is the capital of France?" --jinja -st -n 256 \
+  -ngl 99 --stream-weights -c 512 -t 10 --no-op-offload
+```
 
 Vulkan op offload test:
 
