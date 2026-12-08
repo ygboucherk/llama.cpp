@@ -115,6 +115,7 @@ static std::string get_arch(const std::string & path) {
 
 static llama_model_ptr load_model(const std::string & path, ggml_backend_dev_t dev) {
     llama_model_params model_params = llama_model_default_params();
+    model_params.stream_weights = false; // the fusion tests read the weights on the selected device
     model_params.progress_callback = silent_model_load_progress;
     std::vector<ggml_backend_dev_t> devs = { dev, nullptr };
     model_params.devices = devs.data();

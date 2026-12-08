@@ -5,6 +5,22 @@ Alder Lake GT2 iGPU (Iris Xe, 80 EU). It describes the current defaults, the
 ring behavior, page-cache handling, the Vulkan q8_0 fix, and the measured
 results.
 
+## Recommended setup
+
+For this fork on this host (7.22 GiB model, about 7.5 GiB RAM), the recommended
+configuration is:
+
+- `-ngl 99` with `--stream-weights` (the default): the model stays in the
+  reclaimable mmap and the ring streams whole layers to the GPU for prefill;
+- op offload disabled (the default): host-resident tensors stay on the CPU
+  instead of being copied to the device per graph;
+- the default ring depth 2, which is 3 slots and about 1.22 GiB.
+
+That is a memory-first setup: it makes the 7.22 GiB model usable on this host.
+It is not the fastest setup for a machine that can hold the whole model in
+VRAM. There, load the weights normally (`--no-stream-weights` or
+`--stream-weights 0`) and enable op offload (`--op-offload` or `-opo 1`).
+
 ## Backend choice
 
 SYCL is the preferred backend for the CPU-prefetch / GPU-compute path:
@@ -14,30 +30,33 @@ SYCL is the preferred backend for the CPU-prefetch / GPU-compute path:
 - it has type-specific q8_0 dequant and expert GEMM paths.
 
 Vulkan works for op offload now, but it has no CPU-writable bank and it is
-slower on this iGPU. The fastest configuration overall is still the experts on
-the CPU with attention on the GPU.
+slower on this iGPU. With op offload disabled, the Vulkan CPU-expert
+configuration remains the fastest Vulkan option.
 
 ## Defaults
 
-`llama-bench` and the common tools now use these defaults:
+`llama-bench` and the common tools use these defaults:
 
-| Setting | Value |
-|---|---|
-| `-lm, --load-mode` | `mmap` |
-| `--no-host` | enabled |
-| op offload | enabled |
+| Setting | llama-bench | common tools |
+|---|---|---|
+| `-lm, --load-mode` | `mmap` | `mmap` |
+| `--no-host` | enabled | enabled |
+| `--stream-weights` | enabled | enabled |
+| op offload | disabled (default) | disabled |
 
-For `llama-bench`, op offload is controlled by `--no-op-offload`:
+For `llama-bench`, op offload is controlled by `--op-offload`:
 
 ```text
--nopo, --no-op-offload <0|1>    (default: 0)
+-opo,  --op-offload <0|1>       (default: 0)
+-nopo, --no-op-offload <0|1>    (default: 1)  # alias
 ```
 
-For `llama-cli` and `llama-server`, use `--no-op-offload` to disable it or
-`--op-offload` to enable it. The common default is enabled.
+Use `-opo 1` to enable it. `-nopo` is kept as a compatibility alias. For
+`llama-cli` and `llama-server`, use `--op-offload` to enable it. The default is
+disabled.
 
 The values can still be overridden per run, for example with `-lm auto`,
-`-lm none`, or `--no-op-offload`. `--no-host` is one-way: there is no CLI flag
+`-lm none`, or `--op-offload`. `--no-host` is one-way: there is no CLI flag
 to re-enable backend host buffers once the default is enabled.
 
 ### Budget
@@ -91,7 +110,8 @@ The bank is either:
 Relevant controls:
 
 ```text
---stream-weights             keep the weights in the CPU buffer and stream them for prefill
+--stream-weights             keep the weights in the CPU buffer and stream them for prefill (default)
+--no-stream-weights          load the weights normally
 LLAMA_STREAM_CACHE_MIB=<n>   cap on the whole-layer ring, unset = depth only, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n> layers prefetched ahead, default 2
 LLAMA_PINNED_BUDGET_MIB=<n>  total pinned budget, caps the ring
@@ -221,7 +241,7 @@ SYCL streaming cache test:
 source /opt/intel/oneapi/setvars.sh
 
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p 64 -n 0 -ngl 99 -ncmoe 99 --stream-weights 1 -nopo 1 -r 1
+  -p 64 -n 0 -ngl 99 -ncmoe 99 -r 1
 ```
 
 The whole-layer ring is the default. It holds `depth+1` slots, one layer each
@@ -233,12 +253,14 @@ Whole-layer ring, prefill only:
 
 ```sh
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p 128 -n 0 -ngl 99 --stream-weights 1 -nopo 1 -r 1
+  -p 128 -n 0 -ngl 99 -r 1
 ```
 
-`--stream-weights` is a load-time mode. The ring is used when `n_tokens > 1`;
-decode reads the host weights. `llama-bench` takes `<0|1>`; `llama-cli` and
-`llama-server` use the bare flag.
+`--stream-weights` is a load-time mode and is enabled by default. The ring is
+used when `n_tokens > 1`; decode reads the host weights. `llama-bench` takes
+`<0|1>`; `llama-cli` and `llama-server` use the bare flag. Use
+`--no-stream-weights` in the common tools or `--stream-weights 0` in
+`llama-bench` to load the weights normally.
 
 For a chat prompt, pass `--jinja`. The Inkling 2 template uses its own
 `<|message_user|>` / `<|message_model|>` tokens, which the built-in template
@@ -247,7 +269,7 @@ parser does not support:
 ```sh
 build-sycl/bin/llama-completion -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p "What is the capital of France?" --jinja -st -n 256 \
-  -ngl 99 --stream-weights -c 512 -t 10 --no-op-offload
+  -ngl 99 --stream-weights -c 512 -t 10
 ```
 
 Vulkan op offload test:
@@ -257,8 +279,29 @@ build/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p 512 -n 0 -ngl 99 -ncmoe 99 -r 1
 ```
 
-Use `--no-op-offload` on Vulkan when you want the CPU experts and the faster
-configuration.
+Op offload is disabled by default, which keeps the CPU experts and the faster
+configuration on Vulkan. Use `--op-offload` only for the GPU expert path.
+
+## Reproducibility
+
+The CPU path is deterministic: two CPU-only runs with the same seed and
+settings produced identical tokens. The SYCL path is not bit-reproducible: the
+logits differ by small amounts between runs, consistent with floating-point
+reductions running in a different order. At `temp > 0` the sampler's inverse-CDF
+can then pick a different token even with the same seed. After that the context
+differs and the continuations diverge.
+
+Measured on this host: two GPU runs with the same seed diverged with the ring
+on and with the ring off. Two CPU-only runs with the same seed matched exactly.
+The ring is not the cause.
+
+Consequences:
+
+- greedy (`--temp 0`) is stable while the top token has a margin;
+- `temp 1.0` is a sample, not a correctness check; the same seed is not enough
+  on the GPU;
+- use `--jinja` or `--temp 0` for answer tests, and the CPU path for strict
+  token-level reproducibility.
 
 ## Remaining work
 

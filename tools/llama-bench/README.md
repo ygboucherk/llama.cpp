@@ -53,7 +53,7 @@ test parameters:
   -pg <pp,tg>                               (default: )
   -d, --n-depth <n>                         (default: 0)
   -b, --batch-size <n>                      (default: 2048)
-  -ub, --ubatch-size <n>                    (default: 512)
+  -ub, --ubatch-size <n>                    (default: 1024)
   -ctk, --cache-type-k <t>                  (default: f16)
   -ctv, --cache-type-v <t>                  (default: f16)
   -t, --threads <n>                         (default: system dependent)
@@ -68,14 +68,16 @@ test parameters:
   -fa, --flash-attn <on|off|auto>           (default: auto)
   -dev, --device <dev0/dev1/...>            (default: auto)
   -lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio>
-                                            (default: auto)
+                                            (default: mmap)
   -lzm, --lazy-mode <on|auto|off>           (default: auto)
   -embd, --embeddings <0|1>                 (default: 0)
   -ts, --tensor-split <ts0/ts1/..>          (default: 0)
   -ot --override-tensor <tensor name pattern>=<buffer type>;...
                                             (default: disabled)
-  -nopo, --no-op-offload <0|1>              (default: 0)
-  --no-host <0|1>                           (default: 0)
+  -opo, --op-offload <0|1>                  (default: 0)
+  -nopo, --no-op-offload <0|1>              (default: 1)
+  --no-host <0|1>                           (default: 1)
+  --stream-weights <0|1>                    (default: 1)
   --repack <0|1>                            (default: 1)
 
 Multiple values can be given for each parameter by separating them with ','

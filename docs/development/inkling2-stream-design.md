@@ -23,15 +23,18 @@ The unified ring is in `src/llama-stream.cpp`; the graph substitution is in
 Controls:
 
 ```text
---stream-weights                    keep the weights in the CPU buffer and stream them for prefill
+--stream-weights                    keep the weights in the CPU buffer and stream them for prefill (default)
+--no-stream-weights                 load the weights normally
 LLAMA_STREAM_CACHE_MIB=<n>          cap on the whole-layer ring, unset = depth only, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n>        layers prefetched ahead, default 2
 LLAMA_PINNED_BUDGET_MIB=<n>         total pinned budget, caps the ring
 ```
 
-`--stream-weights` is a load-time mode. It forces the weights to the CPU
-buffer, keeps the layer assignment from `-ngl`, and disables op offload by
-default. `-ot` remains the per-tensor escape hatch.
+`--stream-weights` is a load-time mode and is enabled by default. It forces the
+weights to the CPU buffer and keeps the layer assignment from `-ngl`. Op
+offload is disabled by default, which is the setting streaming needs. `-ot`
+remains the per-tensor escape hatch. Use `--no-stream-weights` to load the
+weights normally.
 
 Behavior and limits:
 

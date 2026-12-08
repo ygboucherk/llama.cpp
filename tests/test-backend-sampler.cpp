@@ -33,6 +33,7 @@ struct test_params {
 
 static llama_model_ptr load_model(const test_args & args) {
     auto mparams = llama_model_default_params();
+    mparams.stream_weights = false; // the backend sampler tests need the weights on the selected device
 
     ggml_backend_dev_t devs[2] = { nullptr, nullptr };
 

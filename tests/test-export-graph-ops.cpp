@@ -170,6 +170,7 @@ int main(int argc, char ** argv) {
         }
 
         llama_model_params model_params = llama_model_default_params();
+        model_params.stream_weights = false; // the graph export tests place weights on the selected devices
         model_params.devices = params.devices.data();
         model_params.no_alloc = true;
 

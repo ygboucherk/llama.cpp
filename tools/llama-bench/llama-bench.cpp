@@ -425,9 +425,9 @@ static const cmd_params cmd_params_defaults = {
     /* tensor_split         */ { std::vector<float>(llama_max_devices(), 0.0f) },
     /* tensor_buft_overrides*/ { std::vector<llama_model_tensor_buft_override>{ { nullptr, nullptr } } },
     /* embeddings           */ { false },
-    /* no_op_offload        */ { false },
+    /* no_op_offload        */ { true },
     /* no_host              */ { true },
-    /* stream_weights       */ { false },
+    /* stream_weights       */ { true },
     /* repack               */ { llama_model_default_params().use_extra_bufts },
     /* fit_params_target    */ { 0 },
     /* fit_params_min_ctx   */ { 0 },
@@ -501,7 +501,8 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -ts, --tensor-split <ts0/ts1/..>                  (default: 0)\n");
     printf("  -ot --override-tensor <tensor name pattern>=<buffer type>;...\n");
     printf("                                                    (default: disabled)\n");
-    printf("  -nopo, --no-op-offload <0|1>                      (default: 0)\n");
+    printf("  -opo, --op-offload <0|1>                          (default: %d)\n", cmd_params_defaults.no_op_offload[0] ? 0 : 1);
+    printf("  -nopo, --no-op-offload <0|1>                      (default: %s)\n", join(cmd_params_defaults.no_op_offload, ",").c_str());
     printf("  --no-host <0|1>                                   (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
     printf("  --stream-weights <0|1>                            (default: %s)\n", join(cmd_params_defaults.stream_weights, ",").c_str());
     printf("  --repack <0|1>                                    (default: %s)\n", join(cmd_params_defaults.repack, ",").c_str());
@@ -917,6 +918,15 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = string_split<bool>(argv[i], split_delim);
                 params.embeddings.insert(params.embeddings.end(), p.begin(), p.end());
+            } else if (arg == "-opo" || arg == "--op-offload") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<bool>(argv[i], split_delim);
+                for (bool v : p) {
+                    params.no_op_offload.push_back(!v);
+                }
             } else if (arg == "-nopo" || arg == "--no-op-offload") {
                 if (++i >= argc) {
                     invalid_param = true;

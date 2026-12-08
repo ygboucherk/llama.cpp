@@ -9,7 +9,7 @@ whole-layer ring (dense + experts), depth 2 (3 slots, 1221.60 MiB
 ```sh
 source /opt/intel/oneapi/setvars.sh
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p <N> -n 0 -ngl 99 --stream-weights 1 -nopo 1 -r 1
+  -p <N> -n 0 -ngl 99 -r 1
 ```
 
 | test | t/s | non-reclaimable | total memory |
@@ -24,6 +24,12 @@ buffers. Non-reclaimable is the ring plus the pinned host and device compute and
 context buffers, excluding the mmap model (`CPU_Mapped`). The host has 7.5 GiB
 of RAM and the model is mmap-backed, so these runs are swap-bound. Treat the
 numbers as a lower bound, not a clean throughput measurement.
+
+This is the recommended setup for this host: `--stream-weights` is enabled and
+op offload is disabled by default. For `llama-bench`, pass `--stream-weights 0`
+to load the weights normally and `-opo 1` to enable op offload. The SYCL logits
+are not bit-reproducible; use `--temp 0` or the CPU path for strict
+reproducibility.
 
 ## Build (CPU, icx/icpx)
 
@@ -54,13 +60,13 @@ export LD_LIBRARY_PATH=/opt/intel/oneapi/compiler/<version>/lib:$LD_LIBRARY_PATH
 Run a prompt:
 
 ```sh
-./build-cpu-icx/bin/llama-cli -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p "What is the capital of France?" --jinja -n 48 -t 10 -ngl 0 -c 1024 -st
+./build-cpu-icx/bin/llama-cli -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p "What is the capital of France?" --jinja --no-stream-weights -n 48 -t 10 -ngl 0 -c 1024 -st
 ```
 
 Run the CPU prefill benchmark:
 
 ```sh
-./build-cpu-icx/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p 512 -n 0 -t 10 -r 1 -ngl 0
+./build-cpu-icx/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p 512 -n 0 -t 10 -r 1 -ngl 0 --stream-weights 0
 ```
 
 Notes:

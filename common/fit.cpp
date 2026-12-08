@@ -70,6 +70,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     llama_model_params mparams_copy = *mparams;
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
+    mparams_copy.stream_weights = false; // the fit measures device placement, not the ring
 
     llama_model * model = common_model_load(paths_model, mparams_copy);
     if (model == nullptr) {
@@ -178,6 +179,7 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
     llama_model_params mparams_copy = *mparams;
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
+    mparams_copy.stream_weights = false; // the fit measures device placement, not the ring
 
     llama_model_ptr model(common_model_load(paths_model, mparams_copy));
     if (!model) {
