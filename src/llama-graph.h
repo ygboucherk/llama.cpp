@@ -859,7 +859,7 @@ struct llm_graph_params {
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
-    const llama_moe_cache        * moe_cache;
+    const llama_moe_cache        * moe_cache; // legacy per-group cache, always null now
     const llama_stream_cache     * stream_cache;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
@@ -1134,7 +1134,7 @@ struct llm_graph_context {
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
-    const llama_moe_cache        * moe_cache;
+    const llama_moe_cache        * moe_cache; // legacy per-group cache, always null now
     const llama_stream_cache     * stream_cache;
 
     const llama_hadamard * hdmd;

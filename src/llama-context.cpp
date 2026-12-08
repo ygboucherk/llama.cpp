@@ -610,6 +610,7 @@ llama_context::llama_context(
         // LLAMA_STREAM_CACHE_MIB: cap on the whole-layer ring, unset = depth only, 0 disables
         // LLAMA_STREAM_CACHE_DEPTH: layers prefetched ahead, default 2
         if (const long stream_mib = getenv("LLAMA_STREAM_CACHE_MIB") ? std::atol(getenv("LLAMA_STREAM_CACHE_MIB")) : -1; stream_mib != 0) {
+            // size is only a cap: the depth sets the slot count, the pinned budget can reduce it
             size_t stream_size = stream_mib > 0 ? (size_t) stream_mib * 1024 * 1024 : (size_t) -1;
             if (const long budget_mib = getenv("LLAMA_PINNED_BUDGET_MIB") ? std::atol(getenv("LLAMA_PINNED_BUDGET_MIB")) : 0; budget_mib > 0) {
                 const size_t budget = (size_t) budget_mib * 1024 * 1024;
@@ -3168,7 +3169,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return true;
     }
 
-    // the slot maps of the MoE cache
+    // the slot maps of the legacy MoE cache; moe_cache is always null now
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
         return true;
     }

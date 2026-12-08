@@ -33,6 +33,7 @@
 #include <unistd.h>
 #endif
 
+// legacy per-group expert cache; no longer constructed, the stream ring replaces it
 namespace {
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers

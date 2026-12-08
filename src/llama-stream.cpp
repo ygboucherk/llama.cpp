@@ -161,6 +161,7 @@ struct llama_stream_cache::impl {
             if (!stream_is_host_weight(t)) {
                 continue;
             }
+            // the ring holds dense and expert weights; experts are the 3D _exps tensors
             const bool expert = stream_is_expert_weight(t);
             if (!expert && !stream_is_dense_weight(t)) {
                 continue;
@@ -207,6 +208,7 @@ struct llama_stream_cache::impl {
                 offsets[il].push_back(off);
                 off += GGML_PAD(ggml_nbytes(t), align);
             }
+            // one slot is the largest layer (dense + experts); smaller layers leave the rest unused
             max_layer_bytes = std::max(max_layer_bytes, off);
             n_tensors += ts.size();
         }
@@ -248,6 +250,7 @@ struct llama_stream_cache::impl {
             for (int32_t s = 0; s < n_slots; ++s) {
                 for (size_t ip = 0; ip < ts.size(); ++ip) {
                     const ggml_tensor * t = ts[ip];
+                    // dense tensors have ne[2] == 1, experts have ne[2] == n_expert, so one view covers both
                     ggml_tensor * v = ggml_new_tensor_3d(ctx_bank.get(), t->type, t->ne[0], t->ne[1], t->ne[2]);
                     GGML_ASSERT(ggml_nbytes(v) == ggml_nbytes(t));
                     v->data = (char *) ggml_backend_buffer_get_base(buf.get()) + (size_t) s*max_layer_bytes + offsets[il][ip];
@@ -301,6 +304,7 @@ struct llama_stream_cache::impl {
         reset_prefetch();
     }
 
+    // fill the whole slot: dense tensors and all experts of the layer
     void fill_layer(int32_t il, int32_t slot) const {
         const layer & l = layers[il];
         for (size_t ip = 0; ip < l.src.size(); ++ip) {
@@ -348,6 +352,7 @@ struct llama_stream_cache::impl {
             return nullptr;
         }
         const int32_t il = it->second.first;
+        // the first get() of a layer opens the slot for this use; all tensors of the layer read it
         if (il != open_layer) {
             open_layer = il;
             open_slot  = use_next % n_slots;
@@ -362,6 +367,7 @@ struct llama_stream_cache::impl {
     }
 
     void build_ticket(const llm_graph_context & g, int32_t il) const {
+        // one ticket per layer per graph: a shared physical layer (loop expansion) must not refill
         if (il < 0 || il >= (int32_t) layers.size() || il == committed_layer) {
             return;
         }
