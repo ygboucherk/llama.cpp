@@ -1812,14 +1812,14 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
 ggml_tensor * llm_graph_context::build_stream_weight(
           ggml_tensor * w,
           ggml_backend_t & backend,
-          int32_t & il) const {
+          int32_t & use) const {
     backend = nullptr;
-    il      = -1;
+    use     = -1;
     // the ring is a prefill optimization: decode reads the host weights
     if (stream_cache == nullptr || n_tokens <= 1) {
         return w;
     }
-    ggml_tensor * w_mm = stream_cache->get(w, il);
+    ggml_tensor * w_mm = stream_cache->begin_use(w, use);
     if (w_mm == nullptr) {
         return w;
     }
@@ -1831,11 +1831,11 @@ void llm_graph_context::build_stream_commit(
           ggml_tensor * w_mm,
           ggml_tensor * res,
           ggml_backend_t backend,
-          int32_t il) const {
+          int32_t use) const {
     if (backend == nullptr) {
         return;
     }
-    stream_cache->build_ticket(*this, il);
+    stream_cache->commit_use(*this, use);
     ggml_backend_sched_set_tensor_backend(sched, w_mm, backend);
     ggml_backend_sched_set_tensor_backend(sched, res, backend);
 }
@@ -1846,8 +1846,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w_s) const {
     // a streamed weight reads the bank view, but the Hadamard map, LoRA and scale still use the original
     ggml_backend_t stream_backend = nullptr;
-    int32_t stream_layer = -1;
-    ggml_tensor * w_mm = build_stream_weight(w, stream_backend, stream_layer);
+    int32_t stream_use = -1;
+    ggml_tensor * w_mm = build_stream_weight(w, stream_backend, stream_use);
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res = ggml_mul_mat(ctx0, w_mm, cur_mm);
@@ -1857,7 +1857,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         res = ggml_mul_mat(ctx0, w_mm, cur_mm);
         stream_backend = nullptr;
     }
-    build_stream_commit(w_mm, res, stream_backend, stream_layer);
+    build_stream_commit(w_mm, res, stream_backend, stream_use);
 
     if (w_mm != w) {
         prec_policy.apply(res, w);
@@ -1938,8 +1938,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w_s) const {
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_backend_t stream_backend = nullptr;
-    int32_t stream_layer = -1;
-    ggml_tensor * w_mm = build_stream_weight(w, stream_backend, stream_layer);
+    int32_t stream_use = -1;
+    ggml_tensor * w_mm = build_stream_weight(w, stream_backend, stream_use);
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the ring holds the whole layer, so the experts are selected by their real ids
     ggml_tensor * res = ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids);
@@ -1949,7 +1949,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         res = ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids);
         stream_backend = nullptr;
     }
-    build_stream_commit(w_mm, res, stream_backend, stream_layer);
+    build_stream_commit(w_mm, res, stream_backend, stream_use);
 
     prec_policy.apply(res);
 

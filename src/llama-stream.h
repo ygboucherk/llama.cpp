@@ -21,14 +21,15 @@ public:
             size_t size, int depth);
     ~llama_stream_cache();
 
-    // bank view of w for this graph and its layer, nullptr if w is not streamed
-    ggml_tensor * get(const ggml_tensor * w, int32_t & il) const;
+    // bank view of w for this graph, nullptr if w is not streamed
+    // reserves the layer use, the slot follows from its index
+    ggml_tensor * begin_use(const ggml_tensor * w, int32_t & use) const;
 
     // the GPU backend that owns the bank, nullptr if the cache is disabled
     ggml_backend_t backend() const;
 
-    // add the start-of-use ticket, once per layer use
-    void build_ticket(const llm_graph_context & g, int32_t il) const;
+    // add the start-of-use ticket of a reserved use, once per layer use
+    void commit_use(const llm_graph_context & g, int32_t use) const;
 
     // scheduler copy callback
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);

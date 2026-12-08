@@ -91,10 +91,10 @@ struct llama_stream_cache::impl {
 
     // the ring is keyed by graph use, not by block: a looped graph revisits blocks
     mutable std::vector<int32_t> use_layer; // layer of each streamed use, in graph order
+    mutable std::vector<bool> use_committed; // whether the use got its ticket
     mutable int32_t use_next        = 0;
-    mutable int32_t open_layer      = -1; // layer of the use that get() is building
-    mutable int32_t open_slot       = -1;
-    mutable int32_t committed_layer = -1; // last layer that got a ticket
+    mutable int32_t committed_layer = -1; // layer of the last reserved use
+    mutable int32_t committed_use   = -1; // index of the last reserved use
     mutable std::vector<int32_t> slot_layer; // layer currently in each ring slot
     mutable std::map<int32_t, std::thread> pf_threads; // slot -> prefetch thread
 
@@ -289,6 +289,7 @@ struct llama_stream_cache::impl {
         }
 
         slot_layer.assign(n_slots, -1);
+        use_committed.assign(max_tickets, false);
 
         LLAMA_LOG_INFO("%s: %s, %zu layers, %zu tensors, %d slots, %.2f MiB bank\n", __func__,
                 ggml_backend_buft_name(buft), by_layer.size(), n_tensors, n_slots, buf_size/1024.0/1024.0);
@@ -309,7 +310,7 @@ struct llama_stream_cache::impl {
     }
 
     void start_prefetch(int32_t u) {
-        if (n_slots < 2 || u < 0 || u >= (int32_t) use_layer.size()) {
+        if (n_slots < 2 || u < 0 || u >= (int32_t) use_layer.size() || !use_committed[u]) {
             return;
         }
         const int32_t il   = use_layer[u];
@@ -323,10 +324,10 @@ struct llama_stream_cache::impl {
     void begin_graph() const {
         reset_prefetch();
         use_layer.clear();
+        std::fill(use_committed.begin(), use_committed.end(), false);
         use_next        = 0;
-        open_layer      = -1;
-        open_slot       = -1;
         committed_layer = -1;
+        committed_use   = -1;
     }
 
     void reset_prefetch() const {
@@ -338,41 +339,40 @@ struct llama_stream_cache::impl {
         pf_threads.clear();
     }
 
-    ggml_tensor * get(const ggml_tensor * w, int32_t & il) const {
+    ggml_tensor * begin_use(const ggml_tensor * w, int32_t & u) const {
         const auto it = tensor_of.find(w);
         if (it == tensor_of.end()) {
-            il = -1;
+            u = -1;
             return nullptr;
         }
-        il = it->second.first;
-        // the first get() of a layer opens the slot for this use; all tensors of the layer read it
-        if (il != open_layer) {
-            open_layer = il;
-            open_slot  = use_next % n_slots;
+        const int32_t il = it->second.first;
+        // one use per layer per graph: a shared physical layer (loop expansion) must not refill
+        if (il != committed_layer) {
+            GGML_ASSERT(use_next < (int32_t) tickets.size());
+            u = use_next++;
+            GGML_ASSERT(u == (int32_t) use_layer.size());
+            use_layer.push_back(il);
+            committed_layer = il;
+            committed_use   = u;
+        } else {
+            u = committed_use;
         }
         const layer & l = layers[il];
-        return l.view[(size_t) open_slot*l.src.size() + it->second.second];
+        const int32_t slot = u % n_slots;
+        return l.view[(size_t) slot*l.src.size() + it->second.second];
     }
 
-    void build_ticket(const llm_graph_context & g, int32_t il) const {
-        // one ticket per layer per graph: a shared physical layer (loop expansion) must not refill
-        if (il < 0 || il >= (int32_t) layers.size() || il == committed_layer) {
-            return;
-        }
-        const layer & l = layers[il];
-        if (l.src.empty()) {
-            return;
-        }
+    void commit_use(const llm_graph_context & g, int32_t u) const {
         // one ticket per use: the scheduler copies a host tensor once per graph, so a
         // shared ticket would not refill a layer that a later loop pass revisits
-        GGML_ASSERT(use_next < (int32_t) tickets.size());
-        const int32_t u = use_next++;
-        GGML_ASSERT(u == (int32_t) use_layer.size());
+        if (u < 0 || u >= (int32_t) use_committed.size() || use_committed[u]) {
+            return;
+        }
+        GGML_ASSERT(u < (int32_t) use_layer.size());
         ggml_tensor * ticket = tickets[u];
-        use_layer.push_back(il);
         // the copy callback recovers the use index from the ticket value
         *(int32_t *) ticket->data = u;
-        committed_layer = il;
+        use_committed[u] = true;
         // the get_rows forces the scheduler to start a split and call the copy callback for the host ticket
         ggml_tensor * out = ggml_get_rows(g.ctx0, ticket, ticket);
         ggml_backend_sched_set_tensor_backend(g.sched, out, backend);
@@ -390,6 +390,7 @@ struct llama_stream_cache::impl {
         const int32_t u    = *(const int32_t *) src->data;
         const int32_t slot = u % n_slots;
         GGML_ASSERT(u >= 0 && u < (int32_t) use_layer.size());
+        GGML_ASSERT(use_committed[u]);
 
         auto th = pf_threads.find(slot);
         if (th != pf_threads.end()) {
@@ -427,16 +428,16 @@ llama_stream_cache::llama_stream_cache(const llama_model & model, bool no_alloc,
 
 llama_stream_cache::~llama_stream_cache() = default;
 
-ggml_tensor * llama_stream_cache::get(const ggml_tensor * w, int32_t & il) const {
-    return pimpl->get(w, il);
+ggml_tensor * llama_stream_cache::begin_use(const ggml_tensor * w, int32_t & use) const {
+    return pimpl->begin_use(w, use);
 }
 
 ggml_backend_t llama_stream_cache::backend() const {
     return pimpl->buf ? pimpl->backend : nullptr;
 }
 
-void llama_stream_cache::build_ticket(const llm_graph_context & g, int32_t il) const {
-    pimpl->build_ticket(g, il);
+void llama_stream_cache::commit_use(const llm_graph_context & g, int32_t use) const {
+    pimpl->commit_use(g, use);
 }
 
 bool llama_stream_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {

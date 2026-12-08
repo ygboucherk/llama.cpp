@@ -1178,18 +1178,18 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
-    // the bank view of a streamed weight, or w itself; also returns the backend and layer of the use
+    // the bank view of a streamed weight, or w itself; also returns the backend and the reserved use
     ggml_tensor * build_stream_weight(
               ggml_tensor * w,
               ggml_backend_t & backend,
-              int32_t & il) const;
+              int32_t & use) const;
 
-    // send a streamed weight and its result to the bank backend, and register the layer use
+    // send a streamed weight and its result to the bank backend, and add the use ticket
     void build_stream_commit(
               ggml_tensor * w_mm,
               ggml_tensor * res,
               ggml_backend_t backend,
-              int32_t il) const;
+              int32_t use) const;
 
     // do mat_mul, while optionally apply lora and per-tensor scale
     ggml_tensor * build_lora_mm(
