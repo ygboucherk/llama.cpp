@@ -311,7 +311,8 @@ struct llama_stream_cache::impl {
         }
         const int32_t il   = use.layer[u];
         const int32_t slot = u % n_slots;
-        if (slot_layer[slot] == il || pf_threads.count(slot) != 0) {
+        // check the thread first: it may be writing slot_layer[slot]
+        if (pf_threads.count(slot) != 0 || slot_layer[slot] == il) {
             return;
         }
         pf_threads[slot] = std::thread([this, il, slot] { fill_layer(il, slot); });
