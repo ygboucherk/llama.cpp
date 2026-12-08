@@ -173,22 +173,21 @@ and layer `n+1` is still in flight from the previous step. The ring has
 
 ## 2. What already exists
 
-Historical: these pieces fed the legacy per-group cache. The unified ring
-reuses the ticket and copy-callback hooks.
+Historical: these pieces fed the legacy per-group cache, which has since been
+removed. The unified ring reuses the ticket and copy-callback hooks.
 
 Reusable pieces:
 
-- `llama_moe_cache_is_host_weight()` (`src/llama-moe-cache.cpp:494`) is the
-  right predicate for a streamable weight.
-- `bindings` (`:609`) already maps a host tensor to a bank view.
-- `llama_context::sched_copy_experts()` (`src/llama-context.cpp:3150`) is the
+- the host-weight predicate is the right test for a streamable weight.
+- a bank view maps a host tensor to the ring.
+- `llama_context::sched_copy_experts()` (`src/llama-context.cpp`) is the
   scheduler hook. It is called for host weights that need a copy, before the
-  split computes (`ggml/src/ggml-backend.cpp:2135`).
-- The slot map trick (`src/llama-moe-cache.cpp:1465`) already forces a host
-  tensor to the GPU backend and starts a split, which is what a ticket needs.
-- `LLAMA_PINNED_BUDGET_MIB` (`src/llama-context.cpp:610`) and
-  `llama_get_memory_breakdown()` (`src/llama-ext.h:117`) are the budget hooks.
-- `LLAMA_MOE_CACHE_TIMING` and `GGML_SCHED_TIMING` already report the
+  split computes (`ggml/src/ggml-backend.cpp`).
+- the get_rows trick forces a host tensor to the GPU backend and starts a
+  split, which is what a ticket needs.
+- `LLAMA_PINNED_BUDGET_MIB` (`src/llama-context.cpp`) and
+  `llama_get_memory_breakdown()` (`src/llama-ext.h`) are the budget hooks.
+- the legacy cache's timing envs and `GGML_SCHED_TIMING` reported the
   producer/consumer split at a coarse level.
 
 Expert-specific pieces that must be generalized:
@@ -237,8 +236,8 @@ struct stream_tensor {
 
 The registry replaces `bindings` and keeps the `tensor_refs` count for tensors
 shared by more than one layer. Shared tensors must not be evicted while
-another layer still uses them; the current `evict_layer()` already checks this
-(`src/llama-moe-cache.cpp:1203`).
+another layer still uses them; the legacy cache's `evict_layer()` already
+checked this.
 
 A layer can have both kinds: dense weights are `whole`, experts are `paged`.
 The registry is per device, because each GPU gets its own bank and budget.
