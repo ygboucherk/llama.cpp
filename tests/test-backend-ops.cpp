@@ -12800,6 +12800,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id_bank(GGML_TYPE_NVFP4, GGML_TYPE_F32, 260, 8, true, 2304, 11, 2304));
     test_cases.emplace_back(new test_mul_mat_id_bank_dup(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 260, 8, true, 2304, 11, 2304));
     test_cases.emplace_back(new test_mul_mat_id_bank_dup(GGML_TYPE_NVFP4, GGML_TYPE_F32, 260, 8, true, 2304, 11, 2304));
+    // Q8_0 B: the real model's down-expert activations
+    test_cases.emplace_back(new test_mul_mat_id_bank(GGML_TYPE_Q2_0,  GGML_TYPE_Q8_0, 260, 8, false, 2304, 11, 1152));
+    test_cases.emplace_back(new test_mul_mat_id_bank(GGML_TYPE_NVFP4, GGML_TYPE_Q8_0, 260, 8, false, 2304, 11, 1152));
+    test_cases.emplace_back(new test_mul_mat_id_bank(GGML_TYPE_Q2_0,  GGML_TYPE_Q8_0, 260, 8, true,  2304, 11, 2304));
     test_cases.emplace_back(new test_mul_mat_id_upper(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 260, 8, false, 512, 11, 2304));
     test_cases.emplace_back(new test_mul_mat_id_upper(GGML_TYPE_NVFP4, GGML_TYPE_F32, 260, 8, false, 512, 11, 2304));
 

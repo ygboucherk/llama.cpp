@@ -131,12 +131,13 @@ smaller than Q8_0 and avoid CPU conditioning. Q8_0 is available with
 Q8_0 converter (scalar and AVX2), so it skips the F32 intermediate. F32 is
 about 4x larger than Q8_0.
 
-The Q2_0/NVFP4 grouped GEMM is F32-activation only. The real model uses Q8_0
-expert activations (`GGML_PREC_Q8`), so the grouped path is skipped and the
-per-expert fallback runs. The Q2_0/NVFP4 gather bits stay off by default; with
-them on, a Q2_0 x Q8_0 path is selected and is numerically wrong. Supporting
-Q8_0 B in the grouped GEMM is the next step to remove the host ids round trip
-on the real model.
+The Q2_0/NVFP4 grouped GEMM is F32-activation only. Q8_0 expert activations
+(`GGML_PREC_Q8`) are dequantized to F32 first. The dequant is gated on the
+grouped support, so it only runs when the grouped path is available. On an XMX
+device the down experts can then use the grouped path; on the Iris Xe the XMX
+combos are 0x0, so the grouped path is not selected and the per-expert fallback
+runs. The Q2_0/NVFP4 gather bits stay off by default; with them on, a wrong
+plain Q2_0 x Q8_0 path is selected.
 
 ## Flash attention
 

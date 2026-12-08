@@ -5901,16 +5901,42 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         opt_for_reorder_id(&ctx, src0);
     }
 
-    if (ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
-        if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
-            ggml_sycl_xmx_gather_type_enabled(src0->type)) {
-            opt_for_reorder_id(&ctx, src0);
+    if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+        ggml_sycl_xmx_gather_type_enabled(src0->type)) {
+        opt_for_reorder_id(&ctx, src0);
+    }
+    const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+    const bool grouped_ok = ggml_sycl_grouped_dequant_gemm_device_supported(src0->type, reordered,
+        GGML_PREC_UNDEFINED, n_as, n_ids, ids->ne[1], ne01, ne10, stream);
+
+    // Q8_0 B: dequantize to F32 only when the grouped F32 GEMM can run
+    const size_t src1_f32_size = grouped_ok && src1->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(src1)
+        ? sizeof(float)*ggml_nelements(src1) : 0;
+    ggml_sycl_pool_alloc<char> src1_f32_alloc(ctx.pool(), src1_f32_size > 0 ? src1_f32_size : 1);
+    ggml_tensor src1_f32;
+    const ggml_tensor * src1_dev = src1;
+    if (grouped_ok && src1->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(src1)) {
+        float * f32 = (float *) src1_f32_alloc.get();
+        const to_fp32_sycl_t to_fp32 = ggml_get_to_fp32_sycl(src1->type, dst);
+        if (f32 != nullptr && to_fp32 != nullptr) {
+            to_fp32(src1->data, f32, ggml_nelements(src1), stream);
+            src1_f32 = *src1;
+            src1_f32.type = GGML_TYPE_F32;
+            src1_f32.data = f32;
+            src1_f32.nb[0] = sizeof(float);
+            src1_f32.nb[1] = src1_f32.ne[0]*sizeof(float);
+            src1_f32.nb[2] = src1_f32.ne[1]*src1_f32.nb[1];
+            src1_f32.nb[3] = src1_f32.ne[2]*src1_f32.nb[2];
+            src1_dev = &src1_f32;
         }
-        const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-        const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
+    }
+    ggml_tensor dst_g = *dst;
+    dst_g.src[1] = const_cast<ggml_tensor *>(src1_dev);
+    if (ggml_sycl_mul_mat_id_device_sched_eligible(&dst_g)) {
+        const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1_dev->data, nullptr, src1_dev->ne[1], src1_dev->nb[1], src1_dev->nb[2] };
         const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
         if (ggml_sycl_grouped_dequant_gemm_device(src0->type, reordered, src0->data, nb02, src1_rows,
-                ggml_sycl_src1_prec(dst), dst_rows, (const int32_t *) ids->data, ids->nb[1], n_as, n_ids,
+                src1_dev->type == GGML_TYPE_F32 ? GGML_PREC_UNDEFINED : ggml_sycl_src1_prec(dst), dst_rows, (const int32_t *) ids->data, ids->nb[1], n_as, n_ids,
                 ids->ne[1], ne01, ne10, ctx.pool(), stream)) {
             // the device schedule drops skipped slots (id == -1), so their dst rows are zeroed here
             const char * ids_data = (const char *) ids->data;

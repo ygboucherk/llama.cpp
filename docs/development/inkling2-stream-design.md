@@ -156,10 +156,10 @@ Findings:
 - Flash attention now gathers the K/V rows named by
   `ggml_flash_attn_ext_rows`; `-fa on` works on the looped model. The automatic
   probe still disables FA, and its speedup is not measured.
-- Q2_0 and NVFP4 have fused-GEMM A-stages, but the grouped path is F32-only.
-  The real model uses Q8_0 expert activations, so the grouped path is skipped;
-  the Q2_0/NVFP4 gather bits also select a wrong Q2_0 x Q8_0 path. The default
-  mask keeps them off. Q8_0 B support is the next step.
+- Q2_0 and NVFP4 have fused-GEMM A-stages, and Q8_0 B is dequantized to F32
+  for the grouped path. The dequant is gated on the grouped support. This Iris
+  Xe has XMX combos 0x0, so the grouped path is not selected and the fallback
+  runs; an XMX device would use it.
 - `GGML_SYCL_MMID_CHECK=1` compares the grouped and per-expert outputs on the
   same bank data and logs the first divergence.
 
