@@ -47,6 +47,9 @@ Behavior and limits:
 - The bank is pinned. `LLAMA_STREAM_CACHE_MIB` and `LLAMA_PINNED_BUDGET_MIB`
   cap it.
 
+The Q8_0 and F32 bank modes, and the per-group budget sections later in this
+document, are historical. The ring stores raw bytes only.
+
 ## 0.1 First measurements
 
 Tensor sizes from the full GGUF header, no load:
@@ -60,20 +63,24 @@ Tensor sizes from the full GGUF header, no load:
 | output head | 234.7 MiB |
 | token embedding | 234.7 MiB |
 
-With the default 128 MiB budget and depth 2, the dense ring is:
+With depth 2 the ring has 3 slots, and `slot_bytes` is the largest layer's
+dense + expert bytes:
 
 ```text
-slots = min(3, 128 MiB / 37.94 MiB) = 3
-bank  = 3 * 37.94 MiB = 113.83 MiB
+slot_bytes = max over layers of (dense + expert bytes)  // about 407 MiB
+bank       = 3 * slot_bytes                             // about 1.22 GiB
 ```
 
 The output head and token embedding are excluded from the ring. The output
 head alone was 234 MiB per slot on the slice; including it inflated the ring
 to 469 MiB and caused thrash. The output is still on the host.
 
+The two tables below are the dense-only measurements from before the ring
+included experts. They are historical.
+
 Slice (`inkling2-slice2.gguf`, 1.21 GiB, 1.98 B):
 
-| test | baseline, dense on CPU | stream 128 MiB, depth 2 |
+| test | baseline, dense on CPU | dense-only ring, historical |
 |---|---:|---:|
 | pp8 | 14.12 t/s | 11.02 t/s |
 | pp64 | 45.60 t/s | 39.63 t/s |
@@ -83,7 +90,7 @@ Slice (`inkling2-slice2.gguf`, 1.21 GiB, 1.98 B):
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B):
 
-| test | baseline, dense on CPU | stream 128 MiB, depth 2 |
+| test | baseline, dense on CPU | dense-only ring, historical |
 |---|---:|---:|
 | pp64 | 8.50 t/s | 7.95 t/s |
 | pp128 | 11.62 t/s | 15.96 t/s |
@@ -92,12 +99,10 @@ Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B):
 | pp1024 | - | 17.77 t/s |
 
 Conditions: SYCL, `-p N -n 0 -ngl 99 -ot ".*=CPU" -nopo 1 -r 1`. The
-equivalent load-time mode is `--stream-weights -nopo 1`. Single repeat. The slice runs used explicit 128 MiB before it became the default;
-the default produces the same 110.51 MiB bank on the slice. The full model is
-larger than RAM; its mapping is reclaimable page cache and the runs used swap.
-The pp1024 run was made while the PC was in use, so it is not a clean number.
-The slice pp8 row predates the `n_tokens > 32` gate; pp8 now uses the host
-path and should match the baseline.
+equivalent load-time mode is `--stream-weights -nopo 1`. Single repeat. The
+full model is larger than RAM; its mapping is reclaimable page cache and the
+runs used swap. The pp1024 run was made while the PC was in use, so it is not a
+clean number. The slice pp8 row predates the current ring and is historical.
 
 Findings:
 
@@ -137,9 +142,8 @@ Findings:
 - The tiled MMVQ kernels counted the same dot in every lane and summed all 32
   lanes, so Q2_0 and IQ1_S were overcounted 16x and 4x. They now guard
   `lane < qi/vdr`; the Q2_0 and IQ1_S backend tests pass.
-- The Q8_0 reference path fuses Q2_0 dequant with Q8_0 quantization (scalar and
-  AVX2), removing the F32 intermediate. At pp256 the conditioning fell from
-  59.3 s to 50.3 s of CPU-thread time.
+- The Q8_0 bank mode and its fused Q2_0 conditioning were removed with the
+  per-group cache. The ring stores raw host bytes.
 - The unified whole-layer ring is the default: one ring holds dense and expert
   tensors, `n_slots = min(depth + 1, budget / slot_bytes)`, and the expert
   matmuls use the real ids. The legacy per-group expert bank is no longer

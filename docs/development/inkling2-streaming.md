@@ -200,9 +200,10 @@ The GPU expert path is the limiting factor, not the transfer. Even with all
 expert weights resident, the GPU path was 2.2x to 4.7x slower than the CPU on
 this iGPU.
 
-The generalized dense stream is separate. Its first measurements, the 113.83
-MiB default bank, and the full-model pp64-1024 results are in
-[inkling2-stream-design.md](inkling2-stream-design.md#01-first-measurements).
+The numbers above are from the earlier expert-on-CPU configuration and are
+historical. The unified whole-layer ring and its current prefill benchmarks are
+in the [README](../../README.md) and
+[inkling2-stream-design.md](inkling2-stream-design.md).
 
 ## Usage
 
@@ -228,16 +229,16 @@ The whole-layer ring is the default. It holds `depth+1` slots, one layer each
 caps the ring, `LLAMA_STREAM_CACHE_DEPTH` sets the depth (default 2), and
 `LLAMA_PINNED_BUDGET_MIB` caps the total.
 
-Dense stream, prefill only:
+Whole-layer ring, prefill only:
 
 ```sh
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p 128 -n 0 -ngl 99 --stream-weights 1 -nopo 1 -r 1
 ```
 
-`--stream-weights` is a load-time mode and applies to prefill; decode uses
-the host weights. `llama-bench` takes `<0|1>`; `llama-cli` and `llama-server`
-use the bare flag.
+`--stream-weights` is a load-time mode. The ring is used when `n_tokens > 1`;
+decode reads the host weights. `llama-bench` takes `<0|1>`; `llama-cli` and
+`llama-server` use the bare flag.
 
 Vulkan op offload test:
 
@@ -251,7 +252,7 @@ configuration.
 
 ## Remaining work
 
-- Unify the prefill and decode cache modes.
+- Use the ring at decode as well; it is prefill-only today.
 - Enforce a full memory budget across the bank, KV cache, compute buffers,
   staging, and prefetch buffers.
 - Add deeper page-cache and async I/O control.

@@ -4,11 +4,11 @@ This note records the SYCL work for Inkling 2 on the Alder Lake GT2 iGPU
 (Iris Xe, 80 EU). It covers the fused glue kernels, why an F16 build is not
 faster on this part, and the failed expert MMID experiments.
 
-For the current CPU-prefetch / GPU-compute path, its defaults, the partial
-prefill path, page-cache handling, and the Vulkan q8_0 fix, see
-[inkling2-streaming.md](inkling2-streaming.md). SYCL is the preferred backend
-for that path. The CPU expert path is still the fastest configuration on this
-iGPU.
+Historical note: this documents the earlier per-group MoE cache. That cache is
+no longer constructed. The current path is the unified whole-layer ring in
+[inkling2-streaming.md](inkling2-streaming.md), and the controls below
+(`--moe-cache-mib`, `LLAMA_MOE_CACHE_*`) are removed. SYCL is the preferred
+backend for the ring.
 
 ## Fused Inkling 2 chains
 
@@ -168,10 +168,10 @@ no XMX and the library fallback dequantizes each expert to F32 before GEMM.
 ## Streaming the experts from disk
 
 The model is 7.22 GiB and the host has 7.6 GiB of RAM, so the experts have to be
-streamed from the NVMe drive. The MoE cache (`--moe-cache-mib`) was meant for
-this: the CPU reads the missing experts from the mmap and uploads them into a
-device buffer that the GPU computes from. The numbers below show that this path
-is much slower than keeping the experts on the CPU.
+streamed from the NVMe drive. The earlier MoE cache (`--moe-cache-mib`, now
+removed) was meant for this: the CPU reads the missing experts from the mmap and
+uploads them into a device buffer that the GPU computes from. The numbers below
+show that this path is much slower than keeping the experts on the CPU.
 
 Model: 24 blocks used twice, 128 experts, 8 used per token, 1.70 MiB per expert
 (gate_up + down), 259.5 MiB of experts per layer, 12.4 GiB of host experts.
@@ -417,9 +417,7 @@ fastest configuration for both prefill and decode.
 
 The current defaults differ from this historical measurement:
 
-- raw host bytes are the default expert bank; Q8_0 is the reference mode
-- the Q8_0 reference path fuses Q2_0 dequant with Q8_0 quantization (scalar
-  and AVX2)
+- the ring stores raw host bytes only; the Q8_0 bank mode is gone
 - the tiled MMVQ kernels were fixed to count each dot once
 - Q2_0/NVFP4 fused-GEMM A-stages exist; Q8_0 B is dequantized to F32 before
   the grouped GEMM, gated on grouped support. This Iris Xe has no XMX combo,
