@@ -5876,6 +5876,19 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     const int64_t n_as = ne02;
     const int64_t n_ids = ids->ne[0];
 
+    if (getenv("GGML_SYCL_MMID_CHECK") != nullptr) {
+        fprintf(stderr, "mmid: type=%s src0 ne=[%lld,%lld,%lld] nb=[%zu,%zu,%zu] view=%d ptr=%p "
+                "src1 ne=[%lld,%lld,%lld] nb=[%zu,%zu,%zu] dst ne=[%lld,%lld,%lld] nb=[%zu,%zu,%zu] "
+                "ids ne=[%lld,%lld] nb=[%zu,%zu] cont=%d row11=%d row1=%d\n",
+                ggml_type_name(src0->type),
+                (long long) ne00, (long long) ne01, (long long) ne02, nb00, nb01, nb02,
+                src0->view_src != nullptr, (void *) src0->data,
+                (long long) ne10, (long long) ne11, (long long) ne12, nb10, nb11, nb12,
+                (long long) ne0, (long long) ne1, (long long) ne2, nb0, nb1, nb2,
+                (long long) ids->ne[0], (long long) ids->ne[1], ids->nb[0], ids->nb[1],
+                ggml_is_contiguous(src0), nb11 == sizeof(float)*ne10, nb1 == sizeof(float)*ne0);
+    }
+
     if (ne12 == 1) {
         if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, src1, ids, dst)) {
             return;
@@ -6084,6 +6097,54 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                                                      (float *) dst_contiguous.get(),
                                                      expert_row_offsets.data(), n_as, ne01, ne10, n_routed_rows,
                                                      ctx.mmid_tile_schedule_host, ctx.pool(), stream);
+        }
+
+        if (grouped && getenv("GGML_SYCL_MMID_CHECK") != nullptr) {
+            ggml_sycl_pool_alloc<char> dst_check(ctx.pool(), sizeof(float)*n_routed_rows*ne0);
+            char * dst_check_ptr = dst_check.get();
+            for (int64_t i02 = 0; i02 < n_as; i02++) {
+                const int64_t num_src1_rows = expert_row_counts[i02];
+                if (num_src1_rows == 0) {
+                    continue;
+                }
+                const int64_t expert_row_offset = expert_row_offsets[i02];
+                const size_t nb11_cont = sizeof(float)*ne10;
+                src0_row.data = src0_original + i02*nb02;
+                src1_row.data = src1_contiguous.get() + expert_row_offset*nb11_cont;
+                src1_row.ne[1] = num_src1_rows;
+                src1_row.nb[1] = nb11_cont;
+                src1_row.nb[2] = num_src1_rows*nb11_cont;
+                src1_row.nb[3] = num_src1_rows*nb11_cont;
+                dst_row.data = dst_check_ptr + expert_row_offset*nb1;
+                dst_row.ne[1] = num_src1_rows;
+                dst_row.nb[1] = nb1;
+                dst_row.nb[2] = num_src1_rows*nb1;
+                dst_row.nb[3] = num_src1_rows*nb1;
+                ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row);
+            }
+            SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+            const float * a = (const float *) dst_contiguous.get();
+            const float * b = (const float *) dst_check_ptr;
+            const size_t n = (size_t) n_routed_rows * ne0;
+            size_t bad = 0, first = n;
+            float maxd = 0.0f;
+            for (size_t i = 0; i < n; ++i) {
+                const float d = fabsf(a[i] - b[i]);
+                if (d > 1e-4f) {
+                    bad++;
+                    if (first == n) {
+                        first = i;
+                    }
+                    maxd = std::max(maxd, d);
+                }
+            }
+            fprintf(stderr, "mmid check: n_as=%lld rows=%lld ne0=%lld bad=%zu first=%zu maxd=%g\n",
+                    (long long) n_as, (long long) n_routed_rows, (long long) ne0, bad, first, (double) maxd);
+            if (first < n) {
+                fprintf(stderr, "mmid check first: row=%zu col=%zu grouped=%g fallback=%g\n",
+                        first / (size_t) ne0, first % (size_t) ne0,
+                        (double) a[first], (double) b[first]);
+            }
         }
 
         for (int64_t i02 = 0; i02 < n_as && !grouped; i02++) {
