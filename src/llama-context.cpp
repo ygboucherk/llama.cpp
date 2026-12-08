@@ -607,44 +607,13 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0 && model.hparams.n_expert > 0) {
-            // LLAMA_PINNED_BUDGET_MIB: cap on the device and pinned host memory, the MoE cache gets what the model leaves
-            const long budget_mib = getenv("LLAMA_PINNED_BUDGET_MIB") ? std::atol(getenv("LLAMA_PINNED_BUDGET_MIB")) : 0;
-            if (budget_mib > 0) {
-                const size_t budget = (size_t) budget_mib * 1024 * 1024;
-                size_t used = 0;
-                for (const auto & [buft, size] : model.memory_breakdown()) {
-                    if (!ggml_backend_buft_is_host(buft)) {
-                        used += size;
-                    }
-                }
-                // KV cache, compute buffers and the upload staging, roughly
-                const size_t reserve = 256ull * 1024 * 1024;
-                const size_t avail = budget > used + reserve ? budget - used - reserve : 0;
-                if (cparams.moe_cache_size > avail) {
-                    LLAMA_LOG_WARN("%s: MoE cache of %.2f MiB does not fit in the pinned budget of %.2f MiB (model on device = %.2f MiB), clamping to %.2f MiB\n",
-                            __func__, cparams.moe_cache_size/1024.0/1024.0, budget/1024.0/1024.0,
-                            used/1024.0/1024.0, avail/1024.0/1024.0);
-                    cparams.moe_cache_size = avail;
-                }
-            }
-            if (cparams.moe_cache_size > 0) {
-                try {
-                    moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
-                } catch (const std::exception & e) {
-                    LLAMA_LOG_WARN("%s: MoE cache disabled: %s\n", __func__, e.what());
-                    cparams.moe_cache_size = 0;
-                }
-            }
-        }
-
-        // LLAMA_STREAM_CACHE_MIB: dense weights of GPU layers streamed from the mmap into a device bank
-        // default 128 MiB, set to 0 to disable
-        if (const long stream_mib = getenv("LLAMA_STREAM_CACHE_MIB") ? std::atol(getenv("LLAMA_STREAM_CACHE_MIB")) : 128; stream_mib > 0) {
-            size_t stream_size = (size_t) stream_mib * 1024 * 1024;
+        // LLAMA_STREAM_CACHE_MIB: cap on the whole-layer ring, unset = depth only, 0 disables
+        // LLAMA_STREAM_CACHE_DEPTH: layers prefetched ahead, default 2
+        if (const long stream_mib = getenv("LLAMA_STREAM_CACHE_MIB") ? std::atol(getenv("LLAMA_STREAM_CACHE_MIB")) : -1; stream_mib != 0) {
+            size_t stream_size = stream_mib > 0 ? (size_t) stream_mib * 1024 * 1024 : (size_t) -1;
             if (const long budget_mib = getenv("LLAMA_PINNED_BUDGET_MIB") ? std::atol(getenv("LLAMA_PINNED_BUDGET_MIB")) : 0; budget_mib > 0) {
                 const size_t budget = (size_t) budget_mib * 1024 * 1024;
-                size_t used = cparams.moe_cache_size;
+                size_t used = 0;
                 for (const auto & [buft, size] : model.memory_breakdown()) {
                     if (!ggml_backend_buft_is_host(buft)) {
                         used += size;
@@ -653,8 +622,7 @@ llama_context::llama_context(
                 const size_t reserve = 256ull * 1024 * 1024;
                 const size_t avail = budget > used + reserve ? budget - used - reserve : 0;
                 if (stream_size > avail) {
-                    LLAMA_LOG_WARN("%s: stream cache of %.2f MiB does not fit in the pinned budget, clamping to %.2f MiB\n",
-                            __func__, stream_size/1024.0/1024.0, avail/1024.0/1024.0);
+                    LLAMA_LOG_INFO("%s: stream ring capped by the pinned budget to %.2f MiB\n", __func__, avail/1024.0/1024.0);
                     stream_size = avail;
                 }
             }
@@ -4487,7 +4455,7 @@ llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
-        /*.moe_cache_size              =*/ 2880ull * 1024 * 1024,
+        /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,

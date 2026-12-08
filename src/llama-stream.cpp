@@ -40,6 +40,17 @@ static bool stream_is_dense_weight(const ggml_tensor * t) {
     return t->nb[1] == ggml_row_size(t->type, t->ne[0]) && t->nb[2] == t->nb[1]*t->ne[1];
 }
 
+// expert weights are contiguous 3D tensors, [ne0, ne1, n_expert]
+static bool stream_is_expert_weight(const ggml_tensor * t) {
+    if (t->ne[2] <= 1 || t->ne[3] != 1 || t->ne[0] <= 1 || t->ne[1] <= 1) {
+        return false;
+    }
+    if (strstr(t->name, "_exps") == nullptr) {
+        return false;
+    }
+    return t->nb[1] == ggml_row_size(t->type, t->ne[0]) && t->nb[2] == t->nb[1]*t->ne[1];
+}
+
 // layer of a tensor, n_layer for the output head, -1 if it is not a layer weight
 static int32_t stream_layer_of(const ggml_tensor * t, int32_t n_layer) {
     int il = -1;
@@ -135,7 +146,7 @@ struct llama_stream_cache::impl {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
 
         ggml_init_params params_probe = {
-            /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+            /*.mem_size   =*/ 5*ggml_tensor_overhead(),
             /*.mem_buffer =*/ nullptr,
             /*.no_alloc   =*/ true,
         };
@@ -147,7 +158,11 @@ struct llama_stream_cache::impl {
         const std::vector<ggml_tensor *> all = model.tensors();
         std::map<int32_t, std::vector<ggml_tensor *>> by_layer;
         for (ggml_tensor * t : all) {
-            if (!stream_is_host_weight(t) || !stream_is_dense_weight(t)) {
+            if (!stream_is_host_weight(t)) {
+                continue;
+            }
+            const bool expert = stream_is_expert_weight(t);
+            if (!expert && !stream_is_dense_weight(t)) {
                 continue;
             }
             // the output head is one large tensor, keep it out of the per-layer ring
@@ -160,10 +175,19 @@ struct llama_stream_cache::impl {
             }
             // do not allocate a bank for a type that the backend cannot multiply
             ggml_reset(ctx_probe);
-            ggml_tensor * act   = ggml_new_tensor_2d(ctx_probe, GGML_TYPE_F32, t->ne[0], 1);
-            ggml_tensor * probe = ggml_mul_mat(ctx_probe, t, act);
-            if (!ggml_backend_supports_op(backend, probe)) {
-                continue;
+            if (expert) {
+                ggml_tensor * act = ggml_new_tensor_3d(ctx_probe, GGML_TYPE_F32, t->ne[0], 1, 1);
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx_probe, GGML_TYPE_I32, 1, 1);
+                ggml_tensor * probe = ggml_mul_mat_id(ctx_probe, t, act, ids);
+                if (!ggml_backend_supports_op(backend, probe)) {
+                    continue;
+                }
+            } else {
+                ggml_tensor * act   = ggml_new_tensor_2d(ctx_probe, GGML_TYPE_F32, t->ne[0], 1);
+                ggml_tensor * probe = ggml_mul_mat(ctx_probe, t, act);
+                if (!ggml_backend_supports_op(backend, probe)) {
+                    continue;
+                }
             }
             by_layer[il].push_back(t);
         }
@@ -224,7 +248,7 @@ struct llama_stream_cache::impl {
             for (int32_t s = 0; s < n_slots; ++s) {
                 for (size_t ip = 0; ip < ts.size(); ++ip) {
                     const ggml_tensor * t = ts[ip];
-                    ggml_tensor * v = ggml_new_tensor_3d(ctx_bank.get(), t->type, t->ne[0], t->ne[1], 1);
+                    ggml_tensor * v = ggml_new_tensor_3d(ctx_bank.get(), t->type, t->ne[0], t->ne[1], t->ne[2]);
                     GGML_ASSERT(ggml_nbytes(v) == ggml_nbytes(t));
                     v->data = (char *) ggml_backend_buffer_get_base(buf.get()) + (size_t) s*max_layer_bytes + offsets[il][ip];
                     v->buffer = buf.get();

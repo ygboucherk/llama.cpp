@@ -921,18 +921,31 @@ struct llama_moe_cache::impl {
             }
         };
 
-        // reserve two whole layers per group when the budget allows, so every group
-        // has a depth-2 ring; the rest of the budget is split proportionally
-        const int32_t ring_layers = 2;
+        // reserve whole layers per group when the budget allows, so every group gets
+        // the configured prefetch depth. prefer depth+1 layers (the direct ring writes
+        // the bank in place), then fewer layers (the staging ring prefetches into host
+        // buffers and uploads one layer at a time)
+        const int32_t max_ring_layers = prefetch_depth + 1;
+        int32_t ring_layers = 0;
         std::vector<size_t> ring_min(groups.size(), 0);
         size_t ring_need = 0;
         if (prefill) {
-            for (size_t ig = 0; ig < groups.size(); ++ig) {
-                ring_min[ig] = alloc_size(groups[ig], ring_layers * groups[ig].ref[0]->ne[2]);
-                ring_need += ring_min[ig];
+            for (int32_t cand = max_ring_layers; cand >= 1 && ring_layers == 0; --cand) {
+                size_t need = 0;
+                for (const group & g : groups) {
+                    need += alloc_size(g, cand * g.ref[0]->ne[2]);
+                }
+                if (need > size) {
+                    continue;
+                }
+                ring_layers = cand;
+                ring_need   = need;
+                for (size_t ig = 0; ig < groups.size(); ++ig) {
+                    ring_min[ig] = alloc_size(groups[ig], cand * groups[ig].ref[0]->ne[2]);
+                }
             }
         }
-        const bool ring_fits = prefill && ring_need <= size;
+        const bool ring_fits = prefill && ring_layers > 0;
         if (ring_fits) {
             for (size_t ig = 0; ig < groups.size(); ++ig) {
                 groups[ig].n_slots = ring_layers * groups[ig].ref[0]->ne[2];
@@ -1122,9 +1135,9 @@ struct llama_moe_cache::impl {
                 ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, 100.0*cpu_share);
             for (const group & g : groups) {
                 if (g.id == (int32_t) id) {
-                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth)\n", __func__,
+                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth), ring %d %s\n", __func__,
                         g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]),
-                        (double) g.n_slots/(g.layers.size()*n_expert_used));
+                        (double) g.n_slots/(g.layers.size()*n_expert_used), g.n_ring, direct_ring(g) ? "direct" : "staging");
                 }
             }
         }
@@ -1393,6 +1406,14 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // the direct ring writes the bank in place, so a prefetched layer must land in a
+    // bank slot other than the one being read: it needs depth+1 bank layers. a smaller
+    // ring uses the staging buffers, which can prefetch depth layers with one bank
+    // layer because only the upload touches the bank
+    bool direct_ring(const group & g) const {
+        return devices[g.id].bank_cpu && g.n_ring >= prefetch_depth + 1;
+    }
+
     // prepare layer il while the GPU computes an earlier one
     void start_prefetch(int32_t il) {
         if (il < 0 || il >= (int32_t) layers.size() || pf_prefetched[il]) {
@@ -1404,7 +1425,7 @@ struct llama_moe_cache::impl {
         }
         const group & g = groups[l.ig];
         const int32_t n_expert = g.ref[0]->ne[2];
-        const bool    direct   = devices[g.id].bank_cpu && g.n_ring >= 2;
+        const bool    direct   = direct_ring(g);
         const int32_t n_cached = g.n_ring >= 2 ? n_expert : std::min(g.n_slots, n_expert);
         prefetch_layer(l);
         if (direct) {
@@ -1445,7 +1466,7 @@ struct llama_moe_cache::impl {
 
             const int32_t n_expert = g.ref[0]->ne[2];
             const int32_t ring     = g.n_ring >= 2 ? il % g.n_ring : 0;
-            const bool    direct   = devices[g.id].bank_cpu && g.n_ring >= 2;
+            const bool    direct   = direct_ring(g);
             const int32_t n_cached = g.n_ring >= 2 ? n_expert : std::min(g.n_slots, n_expert);
 
             if (direct) {
@@ -1468,7 +1489,7 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_set_async(backend, dst, l.slot_map_prefill->data, 0, ggml_nbytes(l.slot_map_prefill));
 
             // prepare the layers ahead while this one computes
-            const int32_t lookahead = std::max(1, g.n_ring - 1);
+            const int32_t lookahead = prefetch_depth;
             if (il == 0) {
                 for (int32_t j = 1; j <= lookahead; ++j) {
                     start_prefetch(il + j);

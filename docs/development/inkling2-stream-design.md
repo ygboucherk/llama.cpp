@@ -1,36 +1,32 @@
 # Inkling 2 host-weight streaming: generalized design
 
-Status: first implementation landed in `src/llama-stream.cpp` and the expert
-ring in `src/llama-moe-cache.cpp`. This document remains the design reference.
+Status: the unified whole-layer ring landed in `src/llama-stream.cpp`. The dense
+and expert tensors share one ring, and the legacy per-group expert cache in
+`src/llama-moe-cache.cpp` is no longer constructed.
 
 Scope:
 
 - all host-resident weights of layers assigned to a GPU, not only MoE experts;
 - SYCL first, Vulkan later;
-- raw bytes as the bank format; Q8_0 kept only as a reference mode;
+- raw bytes as the bank format;
 - worker pool with `memcpy`/`pread`, no `io_uring`;
 - hard cap on unreclaimable memory, `LLAMA_PINNED_BUDGET_MIB` (3 GiB target).
 
-The existing expert-only path is documented in
-[inkling2-streaming.md](inkling2-streaming.md). This document describes how to
-generalize it and how to measure the result before committing to the code.
+The existing expert-only history is documented in
+[inkling2-streaming.md](inkling2-streaming.md).
 
 ## 0. Implementation status
 
-The first version is in:
-
-- `src/llama-stream.cpp`: dense stream cache, shared USM ring, tickets.
-- `src/llama-moe-cache.cpp`: expert ring with a configurable depth.
-- `src/llama-graph.cpp`: `build_lora_mm` substitution and backend forcing.
+The unified ring is in `src/llama-stream.cpp`; the graph substitution is in
+`src/llama-graph.cpp`.
 
 Controls:
 
 ```text
 --stream-weights                    keep the weights in the CPU buffer and stream them for prefill
-LLAMA_STREAM_CACHE_MIB=<n>          dense stream bank budget, default 128, 0 disables
+LLAMA_STREAM_CACHE_MIB=<n>          cap on the whole-layer ring, unset = depth only, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n>        layers prefetched ahead, default 2
-LLAMA_MOE_CACHE_PREFETCH_DEPTH=<n>  expert ring depth, default 2
-LLAMA_PINNED_BUDGET_MIB=<n>         total pinned budget, clamps both caches
+LLAMA_PINNED_BUDGET_MIB=<n>         total pinned budget, caps the ring
 ```
 
 `--stream-weights` is a load-time mode. It forces the weights to the CPU
@@ -39,23 +35,17 @@ default. `-ot` remains the per-tensor escape hatch.
 
 Behavior and limits:
 
-- The bank is a shared USM ring. `n_slots = min(depth + 1, budget / max_layer_bytes)`.
-- Only transformer-layer dense weights are streamed. The output head is
-  excluded for now: on the 2-expert slice it alone was 234 MiB per slot, which
-  inflated the ring and caused thrash. The output stays on the host until it
-  gets a dedicated single-slot buffer.
-- A dense matmul is forced to the GPU only when `ggml_backend_supports_op`
-  passes for the actual activation shape. Otherwise the original host weight
-  is used. This prevents the bank from being filled while the op runs on the
-  CPU.
-- The dense stream is used only when `n_tokens > 32`, the same prefill
-  boundary as the MoE cache. Decode reads the host weights. Applying the ring
-  to decode produced no output in a `llama-cli` test; with the gate, the
-  output matches the baseline.
-- The bank is pinned. Keep `LLAMA_STREAM_CACHE_MIB` small, and set
-  `LLAMA_PINNED_BUDGET_MIB` to the real system cap.
-- The expert ring uses the same budget logic; with a small bank it falls back
-  to fewer slots automatically.
+- The ring is one shared USM ring per device. `n_slots = min(depth + 1, budget / slot_bytes)`,
+  where `slot_bytes` is the largest layer's dense + expert bytes.
+- A slot holds one layer's dense tensors and its expert tensors. The expert
+  matmuls use the real expert ids, so there is no slot map and no CPU miss part.
+- The ring is used when `n_tokens > 1`. Decode reads the host weights. Applying
+  the ring to decode produced no output in an earlier `llama-cli` test.
+- A matmul is forced to the GPU only when `ggml_backend_supports_op` passes for
+  the actual activation shape. Otherwise the original host weight is used.
+- The output head and token embedding are excluded from the ring.
+- The bank is pinned. `LLAMA_STREAM_CACHE_MIB` and `LLAMA_PINNED_BUDGET_MIB`
+  cap it.
 
 ## 0.1 First measurements
 
@@ -150,9 +140,11 @@ Findings:
 - The Q8_0 reference path fuses Q2_0 dequant with Q8_0 quantization (scalar and
   AVX2), removing the F32 intermediate. At pp256 the conditioning fell from
   59.3 s to 50.3 s of CPU-thread time.
-- The default expert bank is raw, 2880 MiB, and reserves two whole layers per
-  group. All groups reach `n_ring = 2`. The footprint is about 3.42 GiB
-  non-reclaimable including compute, and pp256 is 7.38 t/s.
+- The unified whole-layer ring is the default: one ring holds dense and expert
+  tensors, `n_slots = min(depth + 1, budget / slot_bytes)`, and the expert
+  matmuls use the real ids. The legacy per-group expert bank is no longer
+  constructed. The footprint and throughput of this configuration have not been
+  re-measured.
 - Flash attention now gathers the K/V rows named by
   `ggml_flash_attn_ext_rows`; `-fa on` works on the looped model. The automatic
   probe still disables FA, and its speedup is not measured.
@@ -165,31 +157,20 @@ Findings:
 
 ## 1. Why generalize
 
-The current cache only handles `ffn_{gate,up,down,gate_up}_exps` of layers
-whose experts are all host-resident. Dense weights, attention weights and the
-output head are not streamed: they are either device-resident or computed on
-the CPU. That is enough for the current best configuration, but it is not a
-general host-weight stream.
+The ring handles every host-resident weight of a layer assigned to a GPU: the
+dense tensors and the expert tensors. A slot is one whole layer, so the graph
+reads the same type and only the data pointer changes, and the expert matmuls
+use the real expert ids. There is no slot map and no CPU miss part.
 
-The generalized path must answer three questions for every host weight used by
-a GPU op:
-
-1. which bank view does the graph use;
-2. when is the bank filled;
-3. who pays for the memory.
-
-The current code answers these for experts with a slot map and a copy
-callback. The generalization keeps that mechanism and makes the tensor set
-dynamic.
-
-The chosen path is raw for all streamed weights. The bank type equals the
-source type, so the graph sees the same type and only the data pointer
-changes. This removes CPU conditioning entirely: the producer is a plain
-copy, and the GPU pays the dequant. Both the dense ring and the expert ring use
-this path. The expert bank reserves two whole layers per group when the budget
-allows, so the prefill ring is depth 2.
+The prefetch depth is the number of layers prepared ahead of the one the GPU
+computes. With `depth = 2`, layer `n+2` is copied while the GPU computes `n`,
+and layer `n+1` is still in flight from the previous step. The ring has
+`depth + 1` slots.
 
 ## 2. What already exists
+
+Historical: these pieces fed the legacy per-group cache. The unified ring
+reuses the ticket and copy-callback hooks.
 
 Reusable pieces:
 
@@ -528,6 +509,9 @@ checks whether D = 3 is worth the extra 0.3 GiB; if the producer is faster
 than the GPU, D = 2 is enough.
 
 ## 7. Measurement plan
+
+Historical: the commands below use the legacy per-group cache flags. The unified
+ring uses `--stream-weights` and the stream flags in section 0.
 
 Run this before changing behavior. The goal is the per-layer producer and
 consumer times, and the real memory breakdown.

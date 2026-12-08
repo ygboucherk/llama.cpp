@@ -42,9 +42,9 @@ to re-enable backend host buffers once the default is enabled.
 
 ### Budget
 
-`LLAMA_PINNED_BUDGET_MIB` clamps the MoE cache size. It subtracts the model's
-non-host buffers and a fixed 256 MiB reserve, then limits `--moe-cache-mib` to
-what is left.
+`LLAMA_PINNED_BUDGET_MIB` clamps the whole-layer ring. It subtracts the model's
+non-host buffers and a fixed 256 MiB reserve, then limits the ring to what is
+left.
 
 It does not account for the KV cache, scheduler compute buffers, staging
 rings, prefetch buffers, host-pinned buffers, or `--mlock` pages. The budget is
@@ -64,72 +64,45 @@ such as `Vulkan_Host` or `SYCL_Host`. Host buffers pin the weights and can
 exhaust RAM even when mmap is enabled. With the plain CPU buffer, the weights
 stay in the mmap and can be evicted.
 
-## How the cache works
+## How the ring works
 
-For a host-resident MoE layer, the cache:
+The stream cache is one whole-layer ring per device. A slot holds one layer's
+host-resident weights used by GPU ops: the dense tensors (attention, norms, ...)
+and the expert tensors (`gate_up`, `down`).
 
-1. reads the expert tensor from the mmap,
-2. conditions it to Q8_0, F32, or raw bytes,
-3. writes it into a GPU-readable bank,
-4. runs `MUL_MAT_ID` on the bank,
-5. computes any missing experts on the CPU when the bank is partial.
+For each layer the cache:
+
+1. reads the layer's tensors from the mmap,
+2. writes them into a ring slot,
+3. runs the dense and expert matmuls from that slot.
+
+The expert matmuls use the real expert ids, because the slot holds all
+`n_expert` experts. There is no slot map and no CPU miss part.
+
+The ring is used when `n_tokens > 1`. Decode reads the host weights. The ring
+is filled by the layer's first streamed matmul and prefetched `depth` layers
+ahead.
 
 The bank is either:
 
 - SYCL shared USM: the CPU writes it directly and the GPU reads it in place, or
 - a device bank uploaded through the pinned staging ring.
 
-The prefill path uses a whole-layer slot map. When the bank can hold every
-expert, the map is the identity. When the bank is smaller, experts past
-`n_slots` map to the zero slot and the CPU map computes them.
-
-Prefill and decode are still separate modes:
-
-- `LLAMA_MOE_CACHE_PREFILL=1`: large batches use the prefill bank, single-token
-  decode bypasses it.
-- Without prefill: small batches use the LRU expert cache, large batches
-  bypass it.
-
-## Partial prefill and hybrid execution
-
-The prefill path supports a bank smaller than `n_expert`:
-
-- one zero slot is reserved with `n_zero`,
-- cached experts are written to slots `0 .. n_cached-1`,
-- missing experts map to the zero slot,
-- the host `cpu_map` maps cached experts to `-1` and missing experts to
-  themselves,
-- the CPU part of the graph is forced to the CPU backend so the scheduler does
-  not offload those host experts for a large batch.
-
-The CPU part computes exactly the missing experts. The result is the sum of the
-GPU cached part and the CPU miss part, with no approximation.
-
 Relevant controls:
 
 ```text
---moe-cache-mib <n>          bank size, default 2880, 0 disables
---moe-cache-cpu-share <f>    share of decode misses computed on the CPU
 --stream-weights             keep the weights in the CPU buffer and stream them for prefill
-LLAMA_MOE_CACHE_PREFILL=0    disable the prefill bank (default on)
-LLAMA_MOE_CACHE_PREFILL_RAW=0    select Q8_0 (default raw host bytes)
-LLAMA_MOE_CACHE_PREFILL_F32=1    condition to F32
-LLAMA_MOE_CACHE_NO_SHARED=1      force a device bank instead of shared USM
-LLAMA_MOE_CACHE_PREFETCH_DEPTH=<n>  expert ring depth, default 2
-LLAMA_STREAM_CACHE_MIB=<n>       dense stream bank budget, default 128, 0 disables
-LLAMA_STREAM_CACHE_DEPTH=<n>     dense layers prefetched ahead, default 2
-GGML_SYCL_MMVQ_IQ_TILED=1        tiled IQ1_S/Q2_0 dense prefill, 9-64 columns
+LLAMA_STREAM_CACHE_MIB=<n>   cap on the whole-layer ring, unset = depth only, 0 disables
+LLAMA_STREAM_CACHE_DEPTH=<n> layers prefetched ahead, default 2
+LLAMA_PINNED_BUDGET_MIB=<n>  total pinned budget, caps the ring
+GGML_SYCL_MMVQ_IQ_TILED=1    tiled IQ1_S/Q2_0 dense prefill, 9-64 columns
 GGML_SYCL_XMX_GATHER_TYPES=<mask>  Q2_0/NVFP4 grouped GEMM opt-in (bits 15/16, default off)
-GGML_SYCL_MMID_CHECK=1           compare grouped and per-expert MMID outputs
--fa on                           force flash attention (row lists are gathered)
-LLAMA_MOE_CACHE_TIMING_CSV=<path>  per-layer timing CSV
+GGML_SYCL_MMID_CHECK=1       compare grouped and per-expert MMID outputs
+-fa on                       force flash attention (row lists are gathered)
 ```
 
-Raw host bytes are the default prefill bank: for IQ1_S/Q2_0 they are about 4x
-smaller than Q8_0 and avoid CPU conditioning. Q8_0 is available with
-`LLAMA_MOE_CACHE_PREFILL_RAW=0`. Its Q2_0 conditioning uses a fused Q2_0 to
-Q8_0 converter (scalar and AVX2), so it skips the F32 intermediate. F32 is
-about 4x larger than Q8_0.
+The ring stores raw host bytes. There is no CPU conditioning and no Q8_0 or F32
+bank mode.
 
 The Q2_0/NVFP4 grouped GEMM is F32-activation only. Q8_0 expert activations
 (`GGML_PREC_Q8`) are dequantized to F32 first. The dequant is gated on the
@@ -139,6 +112,18 @@ combos are 0x0, so the grouped path is not selected and the per-expert fallback
 runs. The Q2_0/NVFP4 gather bits stay off by default; with them on, a wrong
 plain Q2_0 x Q8_0 path is selected.
 
+## Prefetch depth
+
+`LLAMA_STREAM_CACHE_DEPTH` is the number of layers prepared ahead of the one the
+GPU computes. With the default depth 2, layer `n+2` is copied while the GPU
+computes `n`, and layer `n+1` is still in flight from the previous step.
+
+The ring has `depth + 1` slots. `n_slots = min(depth + 1, budget / slot_bytes)`,
+where `slot_bytes` is the largest layer's dense + expert bytes. At depth 2 that
+is 3 slots. The bank is `n_slots * slot_bytes`, so the meaningful knob is the
+depth; `LLAMA_STREAM_CACHE_MIB` and `LLAMA_PINNED_BUDGET_MIB` only cap the slot
+count. The cache logs the slot size, the slot count and the bank size.
+
 ## Flash attention
 
 The looped model uses `ggml_flash_attn_ext_rows`. The SYCL FA path gathers the
@@ -147,27 +132,15 @@ kernel. The gather is correct, but FA stays opt-in: the automatic probe still
 disables it, so pass `-fa on`. Its speedup over the manual attention path has
 not been measured yet.
 
-## Parallel prefetch and page-cache control
+## Parallel prefetch
 
-The prefill prefetch thread reads and conditions the next layer while the
-current layer computes.
+The prefill prefetch threads read the layers ahead while the current layer
+computes. With depth 2, two layers are in flight: `n+1` from the previous step
+and `n+2`, started while the GPU computes `n`. Each thread copies the layer's
+dense and expert tensors into its ring slot.
 
-- Raw expert copies are split into one task per expert and run on a worker
-  pool.
-- Q8_0/F32 conditioning uses the existing multithreaded `condition_rows()`
-  path.
-- `madvise(MADV_WILLNEED)` is called on the next layer's mmap pages.
-- After the cached experts are copied into the bank,
-  `madvise(MADV_DONTNEED)` is called on those source pages.
-- With a partial bank, only cached experts are evicted. Missing experts stay
-  in page cache for the CPU part.
-- Tensors shared by more than one layer are skipped during eviction.
-
-These hints are active only when:
-
-- the model is actually mmap-backed,
-- the tensor is a plain CPU buffer,
-- the platform is Linux.
+The ring is filled with `memcpy` from the mmap. The stream cache does not apply
+the `MADV_WILLNEED` / `MADV_DONTNEED` page-cache hints.
 
 ## Vulkan q8_0 fix
 
@@ -246,16 +219,14 @@ SYCL streaming cache test:
 ```sh
 source /opt/intel/oneapi/setvars.sh
 
-LLAMA_MOE_CACHE_TIMING=1 \
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p 64 -n 0 -ngl 99 -ncmoe 99 -r 1
+  -p 64 -n 0 -ngl 99 -ncmoe 99 --stream-weights 1 -nopo 1 -r 1
 ```
 
-The 2880 MiB bank and the raw prefill path are now the defaults. The bank
-reserves two whole layers per expert group when it fits, so the prefill ring is
-depth 2 for every group. `--moe-cache-mib 0` disables the bank;
-`LLAMA_MOE_CACHE_PREFILL=0` keeps the paged path only;
-`LLAMA_MOE_CACHE_PREFILL_RAW=0` selects Q8_0.
+The whole-layer ring is the default. It holds `depth+1` slots, one layer each
+(dense + experts), and prefetches `depth` layers ahead. `LLAMA_STREAM_CACHE_MIB`
+caps the ring, `LLAMA_STREAM_CACHE_DEPTH` sets the depth (default 2), and
+`LLAMA_PINNED_BUDGET_MIB` caps the total.
 
 Dense stream, prefill only:
 

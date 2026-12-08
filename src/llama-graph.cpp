@@ -1820,7 +1820,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     ggml_tensor * w_mm = w;
     ggml_backend_t stream_backend = nullptr;
     int32_t stream_layer = -1;
-    if (stream_cache != nullptr && n_tokens > 32) {
+    if (stream_cache != nullptr && n_tokens > 1) {
         stream_layer = stream_cache->layer_of(w);
         if (stream_layer >= 0) {
             w_mm = stream_cache->get(w);
@@ -1922,11 +1922,34 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * slots,
                  bool   cached) const {
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+    // the unified stream ring holds the whole layer, so the experts are selected by their real ids
+    ggml_tensor * w_mm = w;
+    ggml_backend_t stream_backend = nullptr;
+    int32_t stream_layer = -1;
+    if (stream_cache != nullptr && n_tokens > 1) {
+        stream_layer = stream_cache->layer_of(w);
+        if (stream_layer >= 0) {
+            w_mm = stream_cache->get(w);
+            stream_backend = stream_cache->backend();
+            slots = nullptr;
+        }
+    }
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
+        ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids) :
         ggml_mul_mat_id(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots);
+    if (stream_backend != nullptr && !ggml_backend_supports_op(stream_backend, res)) {
+        // the backend cannot consume the raw bank, keep the host weight
+        w_mm = w;
+        res = ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids);
+        stream_backend = nullptr;
+    }
+    if (stream_backend != nullptr) {
+        stream_cache->build_ticket(*this, stream_layer);
+        ggml_backend_sched_set_tensor_backend(sched, w_mm, stream_backend);
+        ggml_backend_sched_set_tensor_backend(sched, res, stream_backend);
+    }
 
     prec_policy.apply(res);
 
