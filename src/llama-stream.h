@@ -9,7 +9,7 @@
 struct llama_model;
 struct llm_graph_context;
 
-// streams host-resident dense weights of GPU layers into a device-readable bank
+// streams host-resident dense and expert weights of GPU layers into a device-readable bank
 // the source weights stay in the CPU buffer (the mmap), the graph reads the bank
 class llama_stream_cache {
 public:
@@ -21,11 +21,8 @@ public:
             size_t size, int depth);
     ~llama_stream_cache();
 
-    // bank view of w for this graph, nullptr if w is not streamed
-    ggml_tensor * get(const ggml_tensor * w) const;
-
-    // layer of w, -1 if w is not streamed
-    int32_t layer_of(const ggml_tensor * w) const;
+    // bank view of w for this graph and its layer, nullptr if w is not streamed
+    ggml_tensor * get(const ggml_tensor * w, int32_t & il) const;
 
     // the GPU backend that owns the bank, nullptr if the cache is disabled
     ggml_backend_t backend() const;
@@ -39,7 +36,7 @@ public:
     // clear the per-graph state before the graph is built
     void begin_graph() const;
 
-    // join in-flight prefetch and clear the per-graph state
+    // join in-flight prefetch, the bank contents stay valid
     void reset_prefetch() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;

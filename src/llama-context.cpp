@@ -618,6 +618,10 @@ llama_context::llama_context(
                 const int stream_depth = getenv("LLAMA_STREAM_CACHE_DEPTH") ? std::max(1, std::atoi(getenv("LLAMA_STREAM_CACHE_DEPTH"))) : 2;
                 try {
                     stream_cache = std::make_unique<llama_stream_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, stream_size, stream_depth);
+                    if (stream_cache->backend() == nullptr) {
+                        // the cache reported why; do not keep a disabled object
+                        stream_cache.reset();
+                    }
                 } catch (const std::exception & e) {
                     LLAMA_LOG_WARN("%s: stream cache disabled: %s\n", __func__, e.what());
                 }
@@ -3143,7 +3147,7 @@ ggml_status llama_context::graph_compute(
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
-    // the tickets of the dense stream
+    // the tickets of the whole-layer ring
     if (lctx->stream_cache && lctx->stream_cache->copy(backend, src, dst, graph)) {
         return true;
     }

@@ -1819,12 +1819,12 @@ ggml_tensor * llm_graph_context::build_stream_weight(
     if (stream_cache == nullptr || n_tokens <= 1) {
         return w;
     }
-    il = stream_cache->layer_of(w);
-    if (il < 0) {
+    ggml_tensor * w_mm = stream_cache->get(w, il);
+    if (w_mm == nullptr) {
         return w;
     }
     backend = stream_cache->backend();
-    return stream_cache->get(w);
+    return w_mm;
 }
 
 void llm_graph_context::build_stream_commit(
