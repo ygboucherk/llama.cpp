@@ -2013,14 +2013,14 @@ ggml_tensor * llm_graph_context::build_norm(
     }
 
     if (mw) {
-        cur = ggml_mul(ctx0, cur, mw);
+        cur = build_stream_op(mw, [&](ggml_tensor * w) { return ggml_mul(ctx0, cur, w); });
         if (mb) {
             cb(cur, "norm_w", il);
         }
     }
 
     if (mb) {
-        cur = ggml_add(ctx0, cur, mb);
+        cur = build_stream_op(mb, [&](ggml_tensor * b) { return ggml_add(ctx0, cur, b); });
     }
 
     return cur;
@@ -2506,7 +2506,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
+        selection_probs = build_stream_op(exp_probs_b, [&](ggml_tensor * b) { return ggml_add(ctx0, probs, b); });
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 

@@ -12,8 +12,9 @@ configuration is:
 
 - `-ngl 99` with `--stream-weights` (the default): the model stays in the
   reclaimable mmap and the ring streams whole layers to the GPU for prefill;
-- op offload disabled (the default): host-resident tensors stay on the CPU
-  instead of being copied to the device per graph;
+- op offload disabled (the default): the token embedding, the output norm, the
+  output res query and the output head stay on the CPU instead of being copied
+  to the device per graph;
 - the default ring depth 2, which is 3 slots and about 1.22 GiB.
 
 That is a memory-first setup: it makes the 7.22 GiB model usable on this host.
@@ -86,21 +87,26 @@ stay in the mmap and can be evicted.
 ## How the ring works
 
 The stream cache is one whole-layer ring per device. A slot holds one layer's
-host-resident weights used by GPU ops: the dense tensors (attention, norms, ...)
-and the expert tensors (`gate_up`, `down`).
+host-resident weights used by GPU ops: the dense tensors (attention, norms,
+short convolutions, clip scales) and the expert tensors (`gate_up`, `down`).
 
 For each layer the cache:
 
 1. reads the layer's tensors from the mmap,
 2. writes them into a ring slot,
-3. runs the dense and expert matmuls from that slot.
+3. runs the layer from that slot.
 
 The expert matmuls use the real expert ids, because the slot holds all
 `n_expert` experts. There is no slot map and no CPU miss part.
 
+Matmul weights and the small per-layer tensors (norm weights, short-conv
+kernels, clip scales, res queries, router bias) all read the bank, so those ops
+stay on the GPU with the rest of the layer. The SYCL backend implements SiTU and
+L2_CLIP for the same reason: without them the MoE activation and the clip chain
+forced a CPU segment and a copy of the gate/up tensors per layer.
+
 The ring is used when `n_tokens > 1`. Decode reads the host weights. The ring
-is filled by the layer's first streamed matmul and prefetched `depth` layers
-ahead.
+is filled by the layer's first streamed op and prefetched `depth` layers ahead.
 
 The bank is either:
 

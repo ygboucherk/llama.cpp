@@ -163,7 +163,7 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const 
 // scale each row down to an L2 norm of at most threshold, after the optional per-channel scale
 ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor * scale, float threshold) {
     if (scale) {
-        cur = ggml_mul(ctx0, cur, scale);
+        cur = build_stream_op(scale, [&](ggml_tensor * s) { return ggml_mul(ctx0, cur, s); });
     }
 
     return ggml_l2_clip(ctx0, cur, threshold, 1e-6f);
@@ -201,7 +201,8 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
         states = ggml_concat(ctx0, earlier, states, 1);
     }
 
-    ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
+    ggml_tensor * queries = build_stream_op(query,
+            [&](ggml_tensor * q) { return ggml_repeat(ctx0, q, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens)); });
 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
@@ -236,7 +237,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
 
-    ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
+    ggml_tensor * out = build_stream_op(weight, [&](ggml_tensor * w) { return ggml_ssm_conv(ctx0, x, w); });
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
 
     if (dynamic) {

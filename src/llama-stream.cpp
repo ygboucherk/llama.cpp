@@ -27,9 +27,9 @@ static bool stream_is_host_weight(const ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
-// dense matmul weights are contiguous 2D tensors
+// dense weights are contiguous 2D matrices and 1D vectors (norm weights, scales)
 static bool stream_is_dense_weight(const ggml_tensor * t) {
-    if (t->ne[2] != 1 || t->ne[3] != 1 || t->ne[0] <= 1 || t->ne[1] <= 1) {
+    if (t->ne[2] != 1 || t->ne[3] != 1 || t->ne[0] <= 1) {
         return false;
     }
     if (strstr(t->name, "_exps") != nullptr) {
@@ -170,7 +170,8 @@ struct llama_stream_cache::impl {
             if (model.dev_layer(il) != dev) {
                 continue;
             }
-            // do not allocate a bank for a type that the backend cannot multiply
+            // do not allocate a bank for a type that the backend cannot multiply;
+            // vectors are read by elementwise ops, which the scheduler checks per op
             ggml_reset(ctx_probe);
             if (expert) {
                 ggml_tensor * act = ggml_new_tensor_3d(ctx_probe, GGML_TYPE_F32, t->ne[0], 1, 1);
@@ -179,7 +180,7 @@ struct llama_stream_cache::impl {
                 if (!ggml_backend_supports_op(backend, probe)) {
                     continue;
                 }
-            } else {
+            } else if (t->ne[1] > 1) {
                 ggml_tensor * act   = ggml_new_tensor_2d(ctx_probe, GGML_TYPE_F32, t->ne[0], 1);
                 ggml_tensor * probe = ggml_mul_mat(ctx_probe, t, act);
                 if (!ggml_backend_supports_op(backend, probe)) {

@@ -6,6 +6,8 @@
 #include "llama-adapter.h"
 #include "llama-stream-use.h"
 
+#include "ggml-backend.h"
+
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -1195,6 +1197,21 @@ struct llm_graph_context {
               ggml_tensor * res_mm,
               ggml_backend_t backend,
               int32_t use) const;
+
+    // build an op that reads a streamed weight, falling back to the host weight if the bank backend cannot run it
+    template<typename F>
+    ggml_tensor * build_stream_op(ggml_tensor * w, F && build) const {
+        ggml_backend_t backend = nullptr;
+        int32_t        use     = -1;
+        ggml_tensor *  w_s     = build_stream_weight(w, backend, use);
+        ggml_tensor *  res     = build(w_s);
+        if (backend != nullptr && !ggml_backend_supports_op(backend, res)) {
+            res     = build(w);
+            backend = nullptr;
+        }
+        build_stream_commit(w_s, res, backend, use);
+        return res;
+    }
 
     // do mat_mul, while optionally apply lora and per-tensor scale
     ggml_tensor * build_lora_mm(
