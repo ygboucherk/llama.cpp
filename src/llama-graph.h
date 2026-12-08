@@ -4,7 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
-#include "llama-stream.h"
+#include "llama-stream-use.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -23,6 +23,8 @@ struct llama_layer;
 struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
+
+class llama_stream_cache;
 
 struct llama_memory_context_i;
 

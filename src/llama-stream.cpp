@@ -256,6 +256,7 @@ struct llama_stream_cache::impl {
         }
 
         // one ticket per layer use, with headroom for graphs that revisit a layer
+        // if a graph needs more, begin_use() keeps the host weight instead
         const size_t max_tickets = 8*((size_t) n_layer + 1);
         const size_t align_host = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
         buf_host_size = GGML_PAD(max_tickets*sizeof(int32_t), align_host);
@@ -338,7 +339,11 @@ struct llama_stream_cache::impl {
         const int32_t il = it->second.first;
         // one use per layer per graph: a shared physical layer (loop expansion) must not refill
         if (il != use.committed_layer) {
-            GGML_ASSERT(use.next < (int32_t) tickets.size());
+            if (use.next >= (int32_t) tickets.size()) {
+                // out of tickets: keep the host weight for the rest of this graph
+                u = -1;
+                return nullptr;
+            }
             u = use.next++;
             GGML_ASSERT(u == (int32_t) use.layer.size());
             use.layer.push_back(il);
@@ -393,6 +398,7 @@ struct llama_stream_cache::impl {
         const int32_t lookahead = n_slots - 1;
         if (lookahead > 0) {
             if (u == 0) {
+                // the first use has no earlier copy to start the window, fill it here
                 for (int32_t j = 1; j <= lookahead; ++j) {
                     start_prefetch(use, u + j);
                 }
