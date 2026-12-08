@@ -1,8 +1,8 @@
 # Inkling 2 host-weight streaming: generalized design
 
 Status: the unified whole-layer ring landed in `src/llama-stream.cpp`. The dense
-and expert tensors share one ring, and the legacy per-group expert cache in
-`src/llama-moe-cache.cpp` is no longer constructed.
+and expert tensors share one ring, and the legacy per-group expert cache was
+removed.
 
 Scope:
 

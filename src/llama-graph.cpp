@@ -2,7 +2,6 @@
 
 #include "llama-impl.h"
 #include "llama-model.h"
-#include "llama-moe-cache.h"
 #include "llama-stream.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
@@ -1717,7 +1716,6 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     loras            (params.loras),
     mctx             (params.mctx),
     cross            (params.cross),
-    moe_cache        (params.moe_cache),
     stream_cache     (params.stream_cache),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
@@ -1811,22 +1809,45 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
     return rp.n_rot > 0 && rp.n_offs > 0 ? ggml_rope_set_offset(res, rp.n_offs) : res;
 }
 
+ggml_tensor * llm_graph_context::build_stream_weight(
+          ggml_tensor * w,
+          ggml_backend_t & backend,
+          int32_t & il) const {
+    backend = nullptr;
+    il      = -1;
+    // the ring is a prefill optimization: decode reads the host weights
+    if (stream_cache == nullptr || n_tokens <= 1) {
+        return w;
+    }
+    il = stream_cache->layer_of(w);
+    if (il < 0) {
+        return w;
+    }
+    backend = stream_cache->backend();
+    return stream_cache->get(w);
+}
+
+void llm_graph_context::build_stream_commit(
+          ggml_tensor * w_mm,
+          ggml_tensor * res,
+          ggml_backend_t backend,
+          int32_t il) const {
+    if (backend == nullptr) {
+        return;
+    }
+    stream_cache->build_ticket(*this, il);
+    ggml_backend_sched_set_tensor_backend(sched, w_mm, backend);
+    ggml_backend_sched_set_tensor_backend(sched, res, backend);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
     // a streamed weight reads the bank view, but the Hadamard map, LoRA and scale still use the original
-    // the dense ring is a prefill optimization: decode reads the host weights
-    ggml_tensor * w_mm = w;
     ggml_backend_t stream_backend = nullptr;
     int32_t stream_layer = -1;
-    if (stream_cache != nullptr && n_tokens > 1) {
-        stream_layer = stream_cache->layer_of(w);
-        if (stream_layer >= 0) {
-            w_mm = stream_cache->get(w);
-            stream_backend = stream_cache->backend();
-        }
-    }
+    ggml_tensor * w_mm = build_stream_weight(w, stream_backend, stream_layer);
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res = ggml_mul_mat(ctx0, w_mm, cur_mm);
@@ -1836,11 +1857,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         res = ggml_mul_mat(ctx0, w_mm, cur_mm);
         stream_backend = nullptr;
     }
-    if (stream_backend != nullptr) {
-        stream_cache->build_ticket(*this, stream_layer);
-        ggml_backend_sched_set_tensor_backend(sched, w_mm, stream_backend);
-        ggml_backend_sched_set_tensor_backend(sched, res, stream_backend);
-    }
+    build_stream_commit(w_mm, res, stream_backend, stream_layer);
 
     if (w_mm != w) {
         prec_policy.apply(res, w);
@@ -1918,38 +1935,21 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids,
-          ggml_tensor * w_s,
-          ggml_tensor * slots,
-                 bool   cached) const {
+          ggml_tensor * w_s) const {
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
-    // the unified stream ring holds the whole layer, so the experts are selected by their real ids
-    ggml_tensor * w_mm = w;
     ggml_backend_t stream_backend = nullptr;
     int32_t stream_layer = -1;
-    if (stream_cache != nullptr && n_tokens > 1) {
-        stream_layer = stream_cache->layer_of(w);
-        if (stream_layer >= 0) {
-            w_mm = stream_cache->get(w);
-            stream_backend = stream_cache->backend();
-            slots = nullptr;
-        }
-    }
+    ggml_tensor * w_mm = build_stream_weight(w, stream_backend, stream_layer);
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids) :
-        ggml_mul_mat_id(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots);
+    // the ring holds the whole layer, so the experts are selected by their real ids
+    ggml_tensor * res = ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids);
     if (stream_backend != nullptr && !ggml_backend_supports_op(stream_backend, res)) {
         // the backend cannot consume the raw bank, keep the host weight
         w_mm = w;
         res = ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids);
         stream_backend = nullptr;
     }
-    if (stream_backend != nullptr) {
-        stream_cache->build_ticket(*this, stream_layer);
-        ggml_backend_sched_set_tensor_backend(sched, w_mm, stream_backend);
-        ggml_backend_sched_set_tensor_backend(sched, res, stream_backend);
-    }
+    build_stream_commit(w_mm, res, stream_backend, stream_layer);
 
     prec_policy.apply(res);
 
@@ -2609,18 +2609,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         selected_experts = build_inp_moe_ids(n_expert_used, n_tokens);
 
-        // host experts: compute the ids on the device, as the router ids are, because the MoE cache and the expert copy read them there
+        // host experts: compute the ids on the device, as the router ids are, because the expert copy reads them there
         if (down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
             selected_experts = ggml_cont(ctx0, selected_experts);
         }
     }
 
-    // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
+    // compute the expert input before the expert matmuls, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
-
-    // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2631,14 +2627,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_weighted", il);
     }
 
-    // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
+    // the experts selected by ids, up to the down projection
     // ids are the selected experts, for the biases and scales
-    auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
+    auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids) {
         ggml_tensor * up = nullptr;
 
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, up_exps_s, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
+            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
             cb(gate_up, "ffn_moe_gate_up", il);
 
             if (up_exps_s) {
@@ -2657,7 +2653,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(up, "ffn_moe_up", il);
         } else {
             // separate gate and up path
-            up = build_lora_mm_id(up_exps, cur, ids, up_exps_s, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+            up = build_lora_mm_id(up_exps, cur, ids, up_exps_s); // [n_ff, n_expert_used, n_tokens]
             cb(up, "ffn_moe_up", il);
 
             if (up_exps_s) {
@@ -2670,7 +2666,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             if (gate_exps) {
-                cur = build_lora_mm_id(gate_exps, cur, ids, gate_exps_s, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+                cur = build_lora_mm_id(gate_exps, cur, ids, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
                 cb(cur, "ffn_moe_gate", il);
             } else {
                 cur = up;
@@ -2796,7 +2792,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s); // [n_embd, n_expert_used, n_tokens]
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
         cb(experts, "ffn_moe_down", il);
 
@@ -2807,12 +2803,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
-        moe_cache->build_experts(*this, cache, cur, selected_experts,
-                [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
-                    return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
-                }, &build_experts);
+    ggml_tensor * experts = build_experts(cur, selected_experts);
 
     if (down_exps_s) {
         cb(experts, "ffn_moe_down_scaled", il);

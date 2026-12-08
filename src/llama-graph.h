@@ -23,7 +23,6 @@ struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
 
-class llama_moe_cache;
 class llama_stream_cache;
 
 struct llama_memory_context_i;
@@ -859,7 +858,6 @@ struct llm_graph_params {
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
-    const llama_moe_cache        * moe_cache; // legacy per-group cache, always null now
     const llama_stream_cache     * stream_cache;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
@@ -1134,7 +1132,6 @@ struct llm_graph_context {
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
-    const llama_moe_cache        * moe_cache; // legacy per-group cache, always null now
     const llama_stream_cache     * stream_cache;
 
     const llama_hadamard * hdmd;
@@ -1181,6 +1178,19 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // the bank view of a streamed weight, or w itself; also returns the backend and layer of the use
+    ggml_tensor * build_stream_weight(
+              ggml_tensor * w,
+              ggml_backend_t & backend,
+              int32_t & il) const;
+
+    // send a streamed weight and its result to the bank backend, and register the layer use
+    void build_stream_commit(
+              ggml_tensor * w_mm,
+              ggml_tensor * res,
+              ggml_backend_t backend,
+              int32_t il) const;
+
     // do mat_mul, while optionally apply lora and per-tensor scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
@@ -1188,14 +1198,11 @@ struct llm_graph_context {
               ggml_tensor * w_s = nullptr) const;
 
     // do mat_mul_id, while optionally apply lora and per-expert scale
-    // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
               ggml_tensor * ids,
-              ggml_tensor * w_s    = nullptr,
-              ggml_tensor * slots  = nullptr,
-                     bool   cached = true) const;
+              ggml_tensor * w_s = nullptr) const;
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range
