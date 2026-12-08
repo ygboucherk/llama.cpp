@@ -144,6 +144,21 @@ Findings:
   `GGML_SYCL_MMVQ_IQ_TILED` (default 1) for 9-64 columns. It improved pp64
   from 7.95 to 10.77 t/s on the full model and was neutral to slightly slower
   at pp128, so the gate keeps pp128+ on the dequant path.
+- The tiled MMVQ kernels counted the same dot in every lane and summed all 32
+  lanes, so Q2_0 and IQ1_S were overcounted 16x and 4x. They now guard
+  `lane < qi/vdr`; the Q2_0 and IQ1_S backend tests pass.
+- The Q8_0 reference path fuses Q2_0 dequant with Q8_0 quantization (scalar and
+  AVX2), removing the F32 intermediate. At pp256 the conditioning fell from
+  59.3 s to 50.3 s of CPU-thread time.
+- The default expert bank is raw, 2880 MiB, and reserves two whole layers per
+  group. All groups reach `n_ring = 2`. The footprint is about 3.42 GiB
+  non-reclaimable including compute, and pp256 is 7.38 t/s.
+- Flash attention now gathers the K/V rows named by
+  `ggml_flash_attn_ext_rows`; `-fa on` works on the looped model. The automatic
+  probe still disables FA, and its speedup is not measured.
+- Q2_0 and NVFP4 have fused-GEMM A-stages, but the grouped path is opt-in
+  (`GGML_SYCL_XMX_GATHER_TYPES` bits 15/16). The real-model bank view still
+  gives wrong output, so the default mask keeps the fallback path.
 
 ## 1. Why generalize
 

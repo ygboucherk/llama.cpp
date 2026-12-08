@@ -412,3 +412,16 @@ path and does it without a copy.
 The next useful steps are a parallel upload and a prefill kernel for Q2_0 and
 NVFP4. Until then, `-ngl 99 -ncmoe 99` with the experts on the CPU is the
 fastest configuration for both prefill and decode.
+
+## Later update
+
+The current defaults differ from this historical measurement:
+
+- raw host bytes are the default expert bank; Q8_0 is the reference mode
+- the Q8_0 reference path fuses Q2_0 dequant with Q8_0 quantization (scalar
+  and AVX2)
+- the tiled MMVQ kernels were fixed to count each dot once
+- Q2_0/NVFP4 fused-GEMM A-stages exist, but the grouped path is opt-in
+- FA row lists are gathered; use `-fa on`
+
+See `inkling2-streaming.md` for the current controls.

@@ -119,12 +119,28 @@ LLAMA_MOE_CACHE_PREFETCH_DEPTH=<n>  expert ring depth, default 2
 LLAMA_STREAM_CACHE_MIB=<n>       dense stream bank budget, default 128, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n>     dense layers prefetched ahead, default 2
 GGML_SYCL_MMVQ_IQ_TILED=1        tiled IQ1_S/Q2_0 dense prefill, 9-64 columns
+GGML_SYCL_XMX_GATHER_TYPES=<mask>  Q2_0/NVFP4 grouped GEMM opt-in (bits 15/16, default off)
+-fa on                           force flash attention (row lists are gathered)
 LLAMA_MOE_CACHE_TIMING_CSV=<path>  per-layer timing CSV
 ```
 
 Raw host bytes are the default prefill bank: for IQ1_S/Q2_0 they are about 4x
 smaller than Q8_0 and avoid CPU conditioning. Q8_0 is available with
-`LLAMA_MOE_CACHE_PREFILL_RAW=0`. F32 is about 4x larger than Q8_0.
+`LLAMA_MOE_CACHE_PREFILL_RAW=0`. Its Q2_0 conditioning uses a fused Q2_0 to
+Q8_0 converter (scalar and AVX2), so it skips the F32 intermediate. F32 is
+about 4x larger than Q8_0.
+
+The Q2_0/NVFP4 grouped GEMM is opt-in. The real-model bank view still gives
+wrong output, so the default `GGML_SYCL_XMX_GATHER_TYPES` mask keeps the
+per-expert fallback.
+
+## Flash attention
+
+The looped model uses `ggml_flash_attn_ext_rows`. The SYCL FA path gathers the
+K/V rows named by the row list into contiguous F16 buffers before the dense
+kernel. The gather is correct, but FA stays opt-in: the automatic probe still
+disables it, so pass `-fa on`. Its speedup over the manual attention path has
+not been measured yet.
 
 ## Parallel prefetch and page-cache control
 

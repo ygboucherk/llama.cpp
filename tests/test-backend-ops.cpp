@@ -6338,6 +6338,31 @@ struct test_mul_mat_id_upper : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT_ID with a bank-style src0: a view of a parent with one extra expert slot
+struct test_mul_mat_id_bank : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",bank=1"; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as_parent = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats + 1);
+        ggml_tensor * as = ggml_view_3d(ctx, as_parent, k, m, n_mats, as_parent->nb[1], as_parent->nb[2], 0);
+        ggml_set_name(as, "as");
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats + int(ids_offset), n);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats || ids_offset) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], ids_offset ? sizeof(int32_t) : 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -12731,6 +12756,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 258, 8, false, 2304, 11, 2304));
     test_cases.emplace_back(new test_mul_mat_id_upper(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 258, 8, false, 2304, 11, 2304));
     test_cases.emplace_back(new test_mul_mat_id_upper(GGML_TYPE_NVFP4, GGML_TYPE_F32, 258, 8, false, 2304, 11, 2304));
+    // ffn_down_exps: M = n_embd = 2304, K = n_ff_exp = 1152
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 260, 8, false, 2304, 11, 1152));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 260, 8, false, 2304, 11, 1152));
+    test_cases.emplace_back(new test_mul_mat_id_upper(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 260, 8, false, 2304, 11, 1152));
+    test_cases.emplace_back(new test_mul_mat_id_upper(GGML_TYPE_NVFP4, GGML_TYPE_F32, 260, 8, false, 2304, 11, 1152));
+    // the bank view has a parent with one extra expert slot
+    test_cases.emplace_back(new test_mul_mat_id_bank(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 260, 8, false, 2304, 11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id_bank(GGML_TYPE_NVFP4, GGML_TYPE_F32, 260, 8, false, 2304, 11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id_bank(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 260, 8, false, 2304, 11, 1152));
+    test_cases.emplace_back(new test_mul_mat_id_bank(GGML_TYPE_NVFP4, GGML_TYPE_F32, 260, 8, false, 2304, 11, 1152));
+    test_cases.emplace_back(new test_mul_mat_id_bank(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 258, 8, false, 2304, 11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id_bank(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 257, 8, false, 2304, 11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id_bank(GGML_TYPE_NVFP4, GGML_TYPE_F32, 257, 8, false, 2304, 11, 2304));
     test_cases.emplace_back(new test_mul_mat_id_upper(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 260, 8, false, 512, 11, 2304));
     test_cases.emplace_back(new test_mul_mat_id_upper(GGML_TYPE_NVFP4, GGML_TYPE_F32, 260, 8, false, 512, 11, 2304));
 
