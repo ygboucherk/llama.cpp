@@ -1566,6 +1566,8 @@ void llm_graph_result::reset() {
     fused_nodes.clear();
     hdmd_inputs.clear();
 
+    stream_use.clear();
+
     const size_t meta_size = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
     if (meta_size != buf_compute_meta_size) {
         // not make_unique: it would zero the whole reserve and make its pages resident
@@ -1728,9 +1730,6 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
-        if (stream_cache != nullptr) {
-            stream_cache->begin_graph();
-        }
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
@@ -1819,7 +1818,7 @@ ggml_tensor * llm_graph_context::build_stream_weight(
     if (stream_cache == nullptr || n_tokens <= 1) {
         return w;
     }
-    ggml_tensor * w_mm = stream_cache->begin_use(w, use);
+    ggml_tensor * w_mm = stream_cache->begin_use(res->get_stream_use(), w, use);
     if (w_mm == nullptr) {
         return w;
     }
@@ -1829,15 +1828,15 @@ ggml_tensor * llm_graph_context::build_stream_weight(
 
 void llm_graph_context::build_stream_commit(
           ggml_tensor * w_mm,
-          ggml_tensor * res,
+          ggml_tensor * res_mm,
           ggml_backend_t backend,
           int32_t use) const {
     if (backend == nullptr) {
         return;
     }
-    stream_cache->commit_use(*this, use);
+    stream_cache->commit_use(*this, res->get_stream_use(), use);
     ggml_backend_sched_set_tensor_backend(sched, w_mm, backend);
-    ggml_backend_sched_set_tensor_backend(sched, res, backend);
+    ggml_backend_sched_set_tensor_backend(sched, res_mm, backend);
 }
 
 ggml_tensor * llm_graph_context::build_lora_mm(

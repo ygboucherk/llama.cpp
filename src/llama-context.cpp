@@ -2944,6 +2944,18 @@ llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
 }
 
+llama_stream_use * llama_context::get_stream_use(ggml_cgraph * gf) const {
+    for (const auto & res : gf_res_prev) {
+        if (res && res->get_gf() == gf) {
+            return &res->get_stream_use();
+        }
+    }
+    if (gf_res_reserve && gf_res_reserve->get_gf() == gf) {
+        return &gf_res_reserve->get_stream_use();
+    }
+    return nullptr;
+}
+
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
 static void ubatch_prepare_reserve(
               llama_ubatch                            & ubatch,
@@ -3133,6 +3145,7 @@ ggml_status llama_context::graph_compute(
     if (stream_cache) {
         stream_cache->reset_prefetch();
     }
+    stream_use_active = stream_cache ? get_stream_use(gf) : nullptr;
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
@@ -3148,7 +3161,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     auto * lctx = static_cast<llama_context *>(user_data);
 
     // the tickets of the whole-layer ring
-    if (lctx->stream_cache && lctx->stream_cache->copy(backend, src, dst, graph)) {
+    if (lctx->stream_cache && lctx->stream_use_active &&
+        lctx->stream_cache->copy(backend, src, dst, *lctx->stream_use_active)) {
         return true;
     }
 

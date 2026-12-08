@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-stream.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -22,8 +23,6 @@ struct llama_layer;
 struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
-
-class llama_stream_cache;
 
 struct llama_memory_context_i;
 
@@ -992,6 +991,8 @@ public:
     ggml_cgraph  * get_gf()  const { return gf; }
     ggml_context * get_ctx() const { return ctx_compute.get(); }
 
+    llama_stream_use & get_stream_use() { return stream_use; }
+
     int64_t get_max_nodes() const;
 
     void set_max_nodes(int64_t max_nodes);
@@ -1052,6 +1053,8 @@ public:
     size_t buf_compute_meta_size = 0;
 
     ggml_cgraph * gf;
+
+    llama_stream_use stream_use;
 
 private:
     int64_t max_nodes;
@@ -1187,7 +1190,7 @@ struct llm_graph_context {
     // send a streamed weight and its result to the bank backend, and add the use ticket
     void build_stream_commit(
               ggml_tensor * w_mm,
-              ggml_tensor * res,
+              ggml_tensor * res_mm,
               ggml_backend_t backend,
               int32_t use) const;
 

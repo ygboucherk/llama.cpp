@@ -287,6 +287,9 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // stream state of the graph result that owns gf, nullptr if none
+    llama_stream_use * get_stream_use(ggml_cgraph * gf) const;
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -454,6 +457,9 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // stream state of the graph being computed, for the copy callback
+    llama_stream_use * stream_use_active = nullptr;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
