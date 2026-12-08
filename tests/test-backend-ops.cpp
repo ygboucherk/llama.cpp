@@ -6313,6 +6313,31 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT_ID with all ids in the upper half of the bank, as the 2-layer ring does
+struct test_mul_mat_id_upper : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",upper=1"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        const int32_t lo = n_mats / 2;
+        const int32_t hi = n_mats;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                if (ggml_is_view_op(t->op)) { continue; }
+                for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                    std::vector<int32_t> data(t->ne[0]);
+                    for (int i = 0; i < t->ne[0]; i++) {
+                        data[i] = lo + (int32_t) (rng() % (hi - lo));
+                    }
+                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -12691,6 +12716,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 37, 2, false, 65, n, 256, 0, false, true));
         }
     }
+
+    // full-model raw expert bank shape: 2-layer ring, n_expert_used = 8, short prompt
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 257, 8, false, 512,  11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 257, 8, false, 512,  11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 257, 8, false, 2304, 11, 512));
+    // the 25-layer group has 259 slots, so its bank view has n_as = 260
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 260, 8, false, 512,  11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 260, 8, false, 512,  11, 2304));
+    // ffn_gate_up_exps: M = 2*n_ff_exp = 2304, K = n_embd = 2304
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 260, 8, false, 2304, 11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 260, 8, false, 2304, 11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 258, 8, false, 2304, 11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 258, 8, false, 2304, 11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id_upper(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 258, 8, false, 2304, 11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id_upper(GGML_TYPE_NVFP4, GGML_TYPE_F32, 258, 8, false, 2304, 11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id_upper(GGML_TYPE_Q2_0,  GGML_TYPE_F32, 260, 8, false, 512, 11, 2304));
+    test_cases.emplace_back(new test_mul_mat_id_upper(GGML_TYPE_NVFP4, GGML_TYPE_F32, 260, 8, false, 512, 11, 2304));
 
     // Both experts receive every token
     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K}) {

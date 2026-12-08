@@ -92,6 +92,39 @@ static void sparse_fa_gather_rows(sycl::queue * stream,
         });
 }
 
+// Gather the K/V rows named by a row list into contiguous per-head buffers.
+void ggml_sycl_fattn_gather_rows(sycl::queue * stream,
+                                 const uint8_t * __restrict__ src,
+                                 uint8_t * __restrict__ dst,
+                                 const int32_t * __restrict__ rows,
+                                 const size_t row_size,
+                                 const size_t src_nb1,
+                                 const size_t src_nb2,
+                                 const int64_t n_kv,
+                                 const int64_t n_head) {
+    GGML_ASSERT(row_size % sizeof(uint32_t) == 0);
+    const size_t words = row_size / sizeof(uint32_t);
+
+    stream->parallel_for(
+        sycl::range<3>((size_t) n_head, (size_t) n_kv, words),
+        [=](sycl::id<3> id) {
+            const int64_t h   = (int64_t) id[0];
+            const int64_t i   = (int64_t) id[1];
+            const size_t  w   = id[2];
+            const int32_t row = rows[i];
+
+            uint32_t * dst_row = (uint32_t *) (dst + ((size_t) (h * n_kv + i)) * row_size);
+            if (row < 0) {
+                dst_row[w] = 0;
+                return;
+            }
+
+            const uint32_t * src_row =
+                (const uint32_t *) (src + (size_t) row * src_nb1 + (size_t) h * src_nb2);
+            dst_row[w] = src_row[w];
+        });
+}
+
 static void sparse_fa_gather_mask(sycl::queue * stream,
                                   const sycl::half * __restrict__ mask,
                                   sycl::half * __restrict__ mask_g,

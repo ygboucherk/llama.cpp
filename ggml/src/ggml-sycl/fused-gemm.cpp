@@ -404,6 +404,8 @@ template <> struct fg_block_traits<block_q3_K>    { static constexpr int qk = QK
 template <> struct fg_block_traits<block_q4_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q5_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q6_K>    { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_q2_0>    { static constexpr int qk = QK2_0; };
+template <> struct fg_block_traits<block_nvfp4>   { static constexpr int qk = QK_NVFP4; };
 
 // The A stages below are the dequantize_block_iq* kernels rewritten for one k step. There a
 // work-item handled one quarter (il) of one 32-wide sub-block (ib); here one lane produces the
@@ -693,6 +695,38 @@ static __dpct_inline__ void fg_decode_q6_K(const uint8_t * __restrict__ ql, cons
 template <typename E>
 static __dpct_inline__ void fg_stage_a(const block_q8_0 * __restrict__ xrow, const int kb, typename E::pair * a) {
     fg_decode_q8_0<E>(xrow[kb].qs, (float) xrow[kb].d, a);
+}
+
+// q2_0: 64 values per block, 32 values per k step. The values are (q - 1) * d.
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_q2_0 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    const block_q2_0 * blk = xrow + kb / (QK2_0 / FG_BK);
+    const uint8_t *    qs  = blk->qs + (kb % (QK2_0 / FG_BK)) * (FG_BK / 4);
+    const float        d   = (float) blk->d;
+#pragma unroll
+    for (int j = 0; j < FG_BK; j += 2) {
+        const int q0 = (qs[j / 4] >> ((j % 4) * 2)) & 3;
+        const int q1 = (qs[(j + 1) / 4] >> (((j + 1) % 4) * 2)) & 3;
+        a[j / 2] = E::make(d * (q0 - 1), d * (q1 - 1));
+    }
+}
+
+// nvfp4: 64 values per block, 32 values per k step, two 16-value sub-blocks with their own scale.
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_nvfp4 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    const block_nvfp4 * blk  = xrow + kb / (QK_NVFP4 / FG_BK);
+    const int           half = kb % (QK_NVFP4 / FG_BK);
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        const int       sub = 2 * half + s;
+        const float     d   = ggml_sycl_ue4m3_to_fp32(blk->d[sub]);
+        const uint8_t * q   = blk->qs + sub * (QK_NVFP4_SUB / 2);
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB / 2; ++j) {
+            a[s * (QK_NVFP4_SUB / 2) + j] = E::make(d * kvalues_mxfp4[q[j] & 0x0F],
+                                                   d * kvalues_mxfp4[q[j] >> 4]);
+        }
+    }
 }
 
 template <typename E>
@@ -1095,6 +1129,8 @@ template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, 
         case GGML_TYPE_IQ1_S:   return fg_visit_layout<block_iq1_s>(reordered, f);
         case GGML_TYPE_IQ1_M:   return fg_visit_layout<block_iq1_m>(reordered, f);
         case GGML_TYPE_Q8_0:    return fg_visit_layout<block_q8_0>(reordered, f);
+        case GGML_TYPE_Q2_0:    return fg_visit_layout<block_q2_0>(reordered, f);
+        case GGML_TYPE_NVFP4:   return fg_visit_layout<block_nvfp4>(reordered, f);
         case GGML_TYPE_Q2_K:    return fg_visit_layout<block_q2_K>(reordered, f);
         case GGML_TYPE_Q3_K:    return fg_visit_layout<block_q3_K>(reordered, f);
         case GGML_TYPE_Q4_K:    return fg_visit_layout<block_q4_K>(reordered, f);

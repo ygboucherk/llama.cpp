@@ -98,8 +98,11 @@ enum ggml_sycl_xmx_gather_type {
     GGML_SYCL_XMX_GATHER_Q6_K     = 1 << 12,
     GGML_SYCL_XMX_GATHER_Q2_K     = 1 << 13,
     GGML_SYCL_XMX_GATHER_Q3_K     = 1 << 14,
+    GGML_SYCL_XMX_GATHER_Q2_0     = 1 << 15,
+    GGML_SYCL_XMX_GATHER_NVFP4    = 1 << 16,
 };
-static constexpr int GGML_SYCL_XMX_GATHER_TYPES_DEFAULT = ~0;
+// Q2_0 and NVFP4 are opt-in: their grouped path is not validated on the looped model yet.
+static constexpr int GGML_SYCL_XMX_GATHER_TYPES_DEFAULT = (1 << 15) - 1;
 extern int g_ggml_sycl_xmx_gather_types;
 
 enum ggml_sycl_mmid_sched_bit {

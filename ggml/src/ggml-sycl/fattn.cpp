@@ -119,6 +119,10 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    // with a K/V row list the kernel sees the gathered rows, not the cache length
+    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
@@ -129,12 +133,12 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     float logit_softcap = 0.0f;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
 
     // XMX-accelerated path: oneDNN SDPA (native F16 and dequant+non-F16).
     // ONEDNN requires min 32 query tokens — short-circuit decode to avoid
     // calling _supported() on every decode FA call.
-    if (Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device)
+    if (!kv_rows && Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device)
         && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
         return BEST_FATTN_KERNEL_ONEDNN;
     }
@@ -157,9 +161,9 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         V->ne[0] == 512 && gqa_ratio == 20 &&
         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
 
-    if (g_ggml_sycl_enable_mkl_fa == 1 && mask && !sinks && gqa_ratio >= 2 &&
+    if (!kv_rows && g_ggml_sycl_enable_mkl_fa == 1 && mask && !sinks && gqa_ratio >= 2 &&
         (standard_shape || glm_mla_shape) &&
-        Q->ne[1] >= 32 && K->ne[1] >= 1024 &&
+        Q->ne[1] >= 32 && n_kv >= 1024 &&
         max_bias == 0.0f && logit_softcap == 0.0f &&
         (Q->ne[3] == K->ne[3] || K->ne[3] == 1)) {
         // F16 K/V strides must be a multiple of ne[0]*2 (the natural row size
@@ -247,19 +251,19 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     }
 
     // q4_0 / q8_0 K/V decode and small batches on Xe2: read the cache directly, no F16 copy of K and V
-    if (ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
+    if (!kv_rows && ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
         return BEST_FATTN_KERNEL_DPAS;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes.
     // BF16 is excluded: the VEC kernel has no BF16 template (it needs GGML_SYCL_FA_ALL_QUANTS for non-F16/Q4_0/Q8_0).
     const bool has_bf16 = (K->type == GGML_TYPE_BF16 || V->type == GGML_TYPE_BF16);
-    const bool can_use_vector_kernel = Q->ne[0] <= 512 && Q->ne[0] % 64 == 0 && K->ne[1] % FATTN_KQ_STRIDE == 0
+    const bool can_use_vector_kernel = Q->ne[0] <= 512 && Q->ne[0] % 64 == 0 && n_kv % FATTN_KQ_STRIDE == 0
         && !has_bf16;
 
     // Fused-XMX path: oneDNN Graph SDPA (flash attention). Strictly
     // additive -- taken only when statically supported, otherwise falls through to VEC/TILE below.
-    if (!ggml_sycl_flash_attn_ext_onednn_failed(device) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
+    if (!kv_rows && !ggml_sycl_flash_attn_ext_onednn_failed(device) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
         return BEST_FATTN_KERNEL_ONEDNN;
     }
 
@@ -285,7 +289,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_TILE;
 }
 
-void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     ggml_sycl_set_device(ctx.device);
 
     ggml_tensor * Q = dst->src[0];
@@ -412,7 +416,68 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
 }
 
+void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * kv_rows = dst->src[5];
+    if (kv_rows == nullptr) {
+        ggml_sycl_flash_attn_ext_impl(ctx, dst);
+        return;
+    }
+
+    ggml_tensor * Q = dst->src[0];
+    ggml_tensor * K = dst->src[1];
+    ggml_tensor * V = dst->src[2];
+    GGML_ASSERT(Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1);
+    GGML_ASSERT(K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16);
+    GGML_ASSERT(K->ne[2] == V->ne[2]);
+
+    const int64_t n_kv   = kv_rows->ne[0];
+    const int64_t n_head = K->ne[2];
+    const size_t  k_row  = ggml_row_size(K->type, K->ne[0]);
+    const size_t  v_row  = ggml_row_size(V->type, V->ne[0]);
+
+    ggml_sycl_pool_alloc<uint8_t> k_alloc(ctx.pool(), (size_t) n_head * n_kv * k_row);
+    ggml_sycl_pool_alloc<uint8_t> v_alloc(ctx.pool(), (size_t) n_head * n_kv * v_row);
+    uint8_t * k_buf = k_alloc.get();
+    uint8_t * v_buf = v_alloc.get();
+
+    dpct::queue_ptr stream = ctx.stream();
+    ggml_sycl_fattn_gather_rows(stream, (const uint8_t *) K->data, k_buf,
+            (const int32_t *) kv_rows->data, k_row, K->nb[1], K->nb[2], n_kv, n_head);
+    ggml_sycl_fattn_gather_rows(stream, (const uint8_t *) V->data, v_buf,
+            (const int32_t *) kv_rows->data, v_row, V->nb[1], V->nb[2], n_kv, n_head);
+
+    ggml_tensor K_g = *K;
+    K_g.data  = k_buf;
+    K_g.ne[1] = n_kv;
+    K_g.nb[1] = k_row;
+    K_g.nb[2] = n_kv * k_row;
+    K_g.nb[3] = n_head * n_kv * k_row;
+
+    ggml_tensor V_g = *V;
+    V_g.data  = v_buf;
+    V_g.ne[1] = n_kv;
+    V_g.nb[1] = v_row;
+    V_g.nb[2] = n_kv * v_row;
+    V_g.nb[3] = n_head * n_kv * v_row;
+
+    ggml_tensor dst_g = *dst;
+    dst_g.src[1] = &K_g;
+    dst_g.src[2] = &V_g;
+    dst_g.src[5] = nullptr;
+
+    ggml_sycl_flash_attn_ext_impl(ctx, &dst_g);
+}
+
 bool ggml_sycl_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+    if (dst->src[5] != nullptr) {
+        const ggml_tensor * Q = dst->src[0];
+        const ggml_tensor * K = dst->src[1];
+        const ggml_tensor * V = dst->src[2];
+        if (Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 ||
+            K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
+            return false;
+        }
+    }
     return ggml_sycl_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }
 
