@@ -477,10 +477,10 @@ static void mul_mat_vec_q_ncols_tiled(
         for (int i = 0; i < blocks_per_row; ++i) {
             const int iby = i * (qk / QK8_1);
             const void * xb = (const void *) (w_local + i * BLOCK_SIZE);
-            for (int j = 0; j < nc; ++j) {
-                const block_q8_1 * yb = &y[(c0 + j) * stride_col_y + iby];
-                for (int elem = 0; elem < qi / vdr; elem += WARP_SIZE) {
-                    const int iqs = elem + vdr * (lane % (qi / vdr));
+            if (lane < qi / vdr) {
+                const int iqs = vdr * lane;
+                for (int j = 0; j < nc; ++j) {
+                    const block_q8_1 * yb = &y[(c0 + j) * stride_col_y + iby];
                     tmp[j] += vec_dot_q_sycl(xb, yb, iqs);
                 }
             }
@@ -588,13 +588,13 @@ static void mul_mat_vec_q_2d_tiled(
 
         if (valid_row) {
             const void * wb = w_local + warp * BLOCK_SIZE;
-            for (int c = 0; c < COLS; ++c) {
-                if (col_tile * COLS + c >= ncols_dst) {
-                    break;
-                }
-                const block_q8_1 * yb = (const block_q8_1 *) (y_local + c * Y_COL_BYTES);
-                for (int elem = 0; elem < qi / vdr; elem += WARP_SIZE) {
-                    const int iqs = elem + vdr * (lane % (qi / vdr));
+            if (lane < qi / vdr) {
+                const int iqs = vdr * lane;
+                for (int c = 0; c < COLS; ++c) {
+                    if (col_tile * COLS + c >= ncols_dst) {
+                        break;
+                    }
+                    const block_q8_1 * yb = (const block_q8_1 *) (y_local + c * Y_COL_BYTES);
                     acc[c] += vec_dot_q_sycl(wb, yb, iqs);
                 }
             }
