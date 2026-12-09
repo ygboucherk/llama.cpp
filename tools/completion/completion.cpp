@@ -140,6 +140,9 @@ int llama_completion(int argc, char ** argv) {
     // load the model and apply lora adapter, if any
     LOG_INF("%s: load the model and apply lora adapter, if any\n", __func__);
 
+    // the chat tool samples one token per sequence; cap the output reserve instead of
+    // sizing the n_vocab * rows logits matrix for the whole ubatch
+    params.n_outputs_max = 8;
     auto llama_init = common_init_from_params(params);
 
     ctx   = llama_init->context();
