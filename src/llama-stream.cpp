@@ -28,39 +28,9 @@ static bool stream_is_host_weight(const ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
-// dense weights are contiguous 2D matrices and 1D vectors (norm weights, scales)
-static bool stream_is_dense_weight(const ggml_tensor * t) {
-    if (t->ne[2] != 1 || t->ne[3] != 1 || t->ne[0] <= 1) {
-        return false;
-    }
-    if (strstr(t->name, "_exps") != nullptr) {
-        return false;
-    }
-    if (strstr(t->name, "token_embd") != nullptr || strstr(t->name, "tok_embd") != nullptr) {
-        return false;
-    }
-    // the bank tensor is recreated from ne and type, so the rows must be contiguous
+// the bank tensor is recreated from ne and type, so the rows must be contiguous
+static bool stream_is_contiguous(const ggml_tensor * t) {
     return t->nb[1] == ggml_row_size(t->type, t->ne[0]) && t->nb[2] == t->nb[1]*t->ne[1];
-}
-
-// expert weights are contiguous 3D tensors, [ne0, ne1, n_expert]
-static bool stream_is_expert_weight(const ggml_tensor * t) {
-    if (t->ne[2] <= 1 || t->ne[3] != 1 || t->ne[0] <= 1 || t->ne[1] <= 1) {
-        return false;
-    }
-    if (strstr(t->name, "_exps") == nullptr) {
-        return false;
-    }
-    return t->nb[1] == ggml_row_size(t->type, t->ne[0]) && t->nb[2] == t->nb[1]*t->ne[1];
-}
-
-// layer of a tensor, -1 if it is not a layer weight
-static int32_t stream_layer_of(const ggml_tensor * t) {
-    int il = -1;
-    if (sscanf(t->name, "blk.%d.", &il) == 1) {
-        return il;
-    }
-    return -1;
 }
 
 // a CPU writable bank lets the prefetch write the weights in place
@@ -279,20 +249,28 @@ struct llama_stream_cache::impl {
 
         const std::vector<ggml_tensor *> all = model.tensors();
         for (ggml_tensor * t : all) {
-            if (!stream_is_host_weight(t)) {
+            // only repeating-block tensors are streamed; the output head and embeddings are not
+            const llama_model::block_tensor * bt = model.block_tensor_of(t);
+            if (bt == nullptr) {
                 continue;
             }
-            // the ring holds dense and expert weights; experts are the 3D _exps tensors
-            const bool expert = stream_is_expert_weight(t);
-            if (!expert && !stream_is_dense_weight(t)) {
+            const int32_t il = bt->il;
+            if (il < 0 || il >= n_layer || model.dev_layer(il) != dev) {
                 continue;
             }
-            // the output head is one large tensor, keep it out of the per-layer ring
-            const int32_t il = stream_layer_of(t);
-            if (il < 0 || il >= n_layer) {
+            // the embedding norm runs before the first block's ticket, so keep it on the host
+            if (bt->kind == LLM_TENSOR_TOKEN_EMBD_NORM) {
                 continue;
             }
-            if (model.dev_layer(il) != dev) {
+            if (!stream_is_host_weight(t) || !stream_is_contiguous(t)) {
+                continue;
+            }
+            const bool expert = llm_tensor_info_for(bt->kind).op == GGML_OP_MUL_MAT_ID;
+            // dense weights are 2D or 1D; experts are 3D over the expert axis
+            if (t->ne[3] != 1 || t->ne[0] <= 1) {
+                continue;
+            }
+            if (expert ? (t->ne[2] <= 1 || t->ne[1] <= 1) : (t->ne[2] != 1)) {
                 continue;
             }
             if (!stream_supported(t, ctx_probe, expert)) {

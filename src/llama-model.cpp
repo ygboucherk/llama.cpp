@@ -2570,9 +2570,14 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
-    return ml.create_tensor(
+    ggml_tensor * t = ml.create_tensor(
         hparams, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
+    if (t != nullptr && tn.bid != -1 &&
+            llm_tensor_info_for(tn.tensor).layer == LLM_TENSOR_LAYER_REPEATING) {
+        block_tensors[t] = { tn.bid, tn.tensor };
+    }
+    return t;
 }
 
 std::string llama_model::arch_name() const {
@@ -2622,6 +2627,11 @@ bool llama_model::no_alloc() const {
 
 bool llama_model::has_mmap() const {
     return !pimpl->mappings.empty();
+}
+
+const llama_model::block_tensor * llama_model::block_tensor_of(const ggml_tensor * t) const {
+    const auto it = block_tensors.find(t);
+    return it == block_tensors.end() ? nullptr : &it->second;
 }
 
 size_t llama_model::mmap_offset(const ggml_tensor * t) const {
