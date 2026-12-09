@@ -122,6 +122,7 @@ int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
 int g_ggml_sycl_xmx_glu_max_cols = GGML_SYCL_XMX_GLU_MAX_COLS;
 int g_ggml_sycl_prioritize_dmmv = 0;
 int g_ggml_sycl_mmvq_iq_tiled = 1;
+int g_ggml_sycl_mmvq_iq_tiled_max_n = 16;
 int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
 int g_ggml_sycl_xmx_gather_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
 int g_ggml_sycl_mmid_sched = GGML_SYCL_MMID_SCHED_DEVICE;
@@ -459,6 +460,7 @@ static void ggml_check_sycl() try {
             std::clamp(ggml_sycl_get_env("GGML_SYCL_XMX_GLU_MAX_COLS", GGML_SYCL_XMX_GLU_MAX_COLS), 0, GGML_SYCL_XMX_GLU_MAX_COLS);
         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
         g_ggml_sycl_mmvq_iq_tiled = ggml_sycl_get_env("GGML_SYCL_MMVQ_IQ_TILED", 1);
+        g_ggml_sycl_mmvq_iq_tiled_max_n = ggml_sycl_get_env("GGML_SYCL_MMVQ_IQ_TILED_MAX_N", 16);
         g_ggml_sycl_graph_eviction_timeout = ggml_sycl_get_env("GGML_SYCL_GRAPH_EVICTION_TIMEOUT", 10);
         g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
         g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE) & 3;
@@ -617,6 +619,7 @@ static void ggml_check_sycl() try {
 
         GGML_LOG_INFO("  GGML_SYCL_PRIORITIZE_DMMV: %d\n", g_ggml_sycl_prioritize_dmmv);
         GGML_LOG_INFO("  GGML_SYCL_MMVQ_IQ_TILED: %d\n", g_ggml_sycl_mmvq_iq_tiled);
+        GGML_LOG_INFO("  GGML_SYCL_MMVQ_IQ_TILED_MAX_N: %d\n", g_ggml_sycl_mmvq_iq_tiled_max_n);
 
         g_ggml_sycl_use_async_mem_op_requested = ggml_sycl_get_env("GGML_SYCL_USE_ASYNC_MEM_OP", 1);
         GGML_LOG_INFO("  GGML_SYCL_USE_ASYNC_MEM_OP: %d\n", g_ggml_sycl_use_async_mem_op_requested);
@@ -5220,10 +5223,10 @@ static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const gg
         return true;
     }
     // the tiled multi-column kernel reuses one weight row across the batch; it wins at
-    // small prefill batches and loses to the dequant GEMM above 64 columns
+    // small prefill batches and loses to the dequant GEMM above 16 columns
     if (g_ggml_sycl_mmvq_iq_tiled &&
         (src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_Q2_0) &&
-        src1->ne[1] <= 64) {
+        src1->ne[1] <= g_ggml_sycl_mmvq_iq_tiled_max_n) {
         const int qk = src0->type == GGML_TYPE_Q2_0 ? QK2_0 : QK_K;
         return src0->ne[0] % qk == 0 && src0->ne[0] / qk <= 32;
     }
@@ -6034,7 +6037,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         const int64_t n_routed_rows = ids->ne[1] * n_ids;
         const int src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
         const size_t q8_row_bytes = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
-        const bool dp4a_supported = ggml_sycl_mmid_dp4a_enabled() &&
+        // the dp4a kernel reads the staging buffer as f32; its rows are only
+        // correct for an f32 src1 (a q8_0 row is copied there as bytes)
+        const bool dp4a_supported = ggml_sycl_mmid_dp4a_enabled() && src1->type == GGML_TYPE_F32 &&
             ggml_sycl_mul_mat_vec_q_2d_tiled_supported(src0->type, (int) ne10);
 
         ggml_sycl_pool_alloc<char> src1_contiguous(ctx.pool(), sizeof(float)*n_routed_rows*ne10);

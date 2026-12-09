@@ -2592,7 +2592,8 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
     const int64_t row_diff = row_high - row_low;
 
     // raw IQ1_S/Q2_0 prefill: one weight row in local memory, swept over the batch
-    if (g_ggml_sycl_mmvq_iq_tiled && src1_ncols > MMVQ_MAX_BATCH_SIZE && src1_ncols <= 64 &&
+    if (g_ggml_sycl_mmvq_iq_tiled && src1_ncols > MMVQ_MAX_BATCH_SIZE &&
+        src1_ncols <= g_ggml_sycl_mmvq_iq_tiled_max_n &&
         (src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_Q2_0)) {
         const int stride_col_y   = src1_padded_col_size / QK8_1;
         const int stride_col_dst = dst->ne[0];
