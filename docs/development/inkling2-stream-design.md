@@ -9,7 +9,7 @@ Scope:
 - all host-resident weights of layers assigned to a GPU, not only MoE experts;
 - SYCL first, Vulkan later;
 - raw bytes as the bank format;
-- worker pool with `memcpy`/`pread`, no `io_uring`;
+- per-fill threads with `pread` (or `memcpy` for the mmap fallback), no `io_uring`;
 - hard cap on unreclaimable memory, `LLAMA_PINNED_BUDGET_MIB` (3 GiB target).
 
 The existing expert-only history is documented in
@@ -27,6 +27,8 @@ Controls:
 --no-stream-weights                 load the weights normally
 LLAMA_STREAM_CACHE_MIB=<n>          cap on the whole-layer ring, unset = depth only, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n>        layers prefetched ahead, default 2
+LLAMA_STREAM_FILL_THREADS=<n>       split one layer fill across n threads, default 2
+LLAMA_STREAM_O_DIRECT=0             fill from the mmap instead of a direct file read
 LLAMA_PINNED_BUDGET_MIB=<n>         total pinned budget, caps the ring
 ```
 
@@ -38,8 +40,9 @@ weights normally.
 
 Behavior and limits:
 
-- The ring is one shared USM ring per device. `n_slots = min(depth + 1, budget / slot_bytes)`,
-  where `slot_bytes` is the largest layer's dense + expert bytes.
+- The ring is one CPU-writable bank per device: shared USM, or a host buffer.
+  `n_slots = min(depth + 1, budget / slot_bytes)`, where `slot_bytes` is the
+  largest layer's dense + expert bytes.
 - A slot holds one layer's dense tensors and its expert tensors. The expert
   matmuls use the real expert ids, so there is no slot map and no CPU miss part.
 - The ring is used when `n_tokens > 1`. Decode reads the host weights. Applying
@@ -214,7 +217,7 @@ Expert-specific pieces that must be generalized:
   slots being filled. A "double buffer" is `D = 1`, `n_slots = 2`.
 - `producer`: time to read and condition one layer.
 - `consumer`: GPU compute time for one layer.
-- `slot`: one layer bank, or one staging buffer for a device bank.
+- `slot`: one layer bank; all slots are views into the same buffer.
 
 Depth only raises throughput when `producer < consumer`. When
 `producer > consumer`, a deeper ring hides latency but the GPU still starves.
@@ -292,43 +295,44 @@ The scheduler calls the copy callback only for a host weight that needs a
 copy (`ggml/src/ggml-backend.cpp:2135`). A dense weight that is replaced by a
 device bank view no longer triggers a copy, so it needs a ticket.
 
-A ticket is a small host tensor in the same `WEIGHTS` buffer as the slot maps:
+A ticket is a small host I32 tensor in a dedicated host buffer:
 
 ```cpp
 ggml_tensor * ticket = ggml_new_tensor_1d(ctx_host, GGML_TYPE_I32, 1);
 // consumed by a GPU op, forced to the cache backend
-ggml_tensor * t = ggml_get_rows(ctx0, ticket, zero_ids);
+ggml_tensor * t = ggml_get_rows(ctx0, ticket, ticket);
 ggml_backend_sched_set_tensor_backend(g.sched, t, backend);
 ggml_build_forward_expand(g.gf, t);
 ```
 
-The callback matches `src == ticket` and:
+The callback matches the ticket tensor and:
 
-1. waits for slot `il % n_slots` to be ready;
-2. starts the fill for layer `il + D` into the free slot;
-3. returns true, so the normal copy is skipped.
+1. joins the prefetch thread for slot `u % n_slots`, if any;
+2. fills the slot for use `u` when it does not hold the layer yet;
+3. starts the fill for use `u + depth` into the free slot;
+4. returns true, so the normal copy is skipped.
 
-The ticket value is irrelevant. The op only exists to make the scheduler
-request a copy at the start of the layer; the callback intercepts it. The
-existing slot map is the same mechanism, so the ticket can reuse its buffer
-and its callback.
+The ticket value is irrelevant; the cache keeps a ticket -> use map. The op
+only exists to make the scheduler request a copy at the start of the layer;
+the callback intercepts it.
 
-Place one ticket at the start of each streamed layer, before the first dense
-op. For a layer with experts, the slot map is later in the layer and cannot
-protect the dense weights, so the start-of-layer ticket is still needed.
+Commit one ticket per layer use, at the first streamed op of the use. The
+legacy slot map used the same mechanism; the unified ring no longer has one.
 
 Risk: a 1-element host weight may be optimized away or may not be marked as
-requiring a copy. Validate with a unit test that the callback fires. Fallback:
-use the layer's slot map as the ticket, or make the ticket `[n_expert]`
-instead of `[1]`.
+requiring a copy. Validate with a unit test that the callback fires.
 
 ### 4.4 Ring and workers
+
+Historical: this section is the first slot-state design. The merged
+implementation uses start-of-use tickets, `slot_layer` and one prefetch thread
+per slot (see 4.3 and `src/llama-stream.cpp`).
 
 Replace `pf_thread` with a ring of `n_slots = D + 1` slots. Each slot has:
 
 ```cpp
 struct slot {
-    ggml_backend_buffer_ptr buf;          // shared USM or pinned staging
+    ggml_backend_buffer_ptr buf;          // one shared USM bank; slots are views
     std::vector<ggml_tensor *> banks;     // one per streamed tensor
     std::atomic<int> state;               // EMPTY, FILLING, READY, IN_USE
 };
@@ -386,9 +390,8 @@ B_cap     = LLAMA_PINNED_BUDGET_MIB (3 GiB target)
 B_model   = non-host model buffers
 B_kv      = non-host KV cache
 B_compute = scheduler compute buffers
-B_staging = pinned staging rings
-B_tickets = slot maps and tickets
-B_avail   = B_cap - B_model - B_kv - B_compute - B_staging - B_tickets
+B_tickets = tickets (small host buffer)
+B_avail   = B_cap - B_model - B_kv - B_compute - B_tickets
 n_slots   = clamp(floor(B_avail / slot_bytes), 1, D_max + 1)
 D         = n_slots - 1
 ```
@@ -419,16 +422,19 @@ Until that exists, the budget is advisory, as the current docs already say.
 
 ### 4.7 Page cache
 
-The source is an mmap, so a read is a page fault plus a copy. Two policies:
+The fill reads the model file with `O_DIRECT` by default, so it does not touch
+the page cache; these policies apply to the mmap fallback (direct I/O
+unavailable, or `LLAMA_STREAM_O_DIRECT=0`). In the fallback a read is a page
+fault plus a copy. Two policies:
 
 - `whole` weights are used every token. Keep their pages if the budget
   allows; otherwise re-read them every layer.
 - `paged` experts are used once per prefill. Evict them after the bank copy,
   but only if the CPU fallback does not need them.
 
-Replace the blanket `MADV_DONTNEED` (`:1195`) with `MADV_COLD` and let the
-kernel decide. Add a counter for major/minor faults so the measurement plan
-can see whether the policy helps.
+If a future fallback adds a `MADV_DONTNEED` pass, prefer `MADV_COLD` and let
+the kernel decide. Add a counter for major/minor faults so the measurement
+plan can see whether the policy helps.
 
 ### 4.8 Prefill and decode
 
@@ -505,7 +511,7 @@ With `n_slots = D + 1`:
 | experts only | Q8_0 | 2 | 3.24 GiB |
 | all weights | Q8_0 | 2 | 4.8 GiB |
 
-The table already excludes `B_model`, `B_kv`, `B_compute` and `B_staging`.
+The table already excludes `B_model`, `B_kv` and `B_compute`.
 Raw all weights fits at D = 2 and still leaves room at D = 3. Q8_0 does not
 fit for a full layer under a 3 GiB cap; it stays a reference mode and a
 per-bank option for a paged expert bank.
@@ -633,7 +639,7 @@ Phase 3: non-shared upload.
 Phase 4: hard budget.
 
 - two-phase reserve, budget at allocation time;
-- include KV, compute, staging and tickets;
+- include KV, compute and tickets;
 - accept: RSS under the cap for every configuration, and
   `llama_get_memory_breakdown()` matches the process.
 
@@ -650,7 +656,7 @@ Phase 4: hard budget.
 - Source assignment: `--stream-weights` keeps the source on the host and the
   bank on the device; `-ot` is the per-tensor override.
 - Copy queue: SYCL shared USM is the only true zero-copy path today. Vulkan
-  needs host import or a staging ring; do not assume parity.
+  needs host import or a CPU-writable bank; do not assume parity.
 - Decode: the miss set is data-dependent. Do not spend the ring on it.
 - Memory pressure: the host is small. A run that fits on an idle machine may
   OOM when a browser is open.

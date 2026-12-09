@@ -4,7 +4,7 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), build `a60be2a90`, direct fill:
+`SYCL0_shared`), measured at build `a60be2a90`, direct fill:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh

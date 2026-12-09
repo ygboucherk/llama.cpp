@@ -66,8 +66,8 @@ to re-enable backend host buffers once the default is enabled.
 non-host buffers and a fixed 256 MiB reserve, then limits the ring to what is
 left.
 
-It does not account for the KV cache, scheduler compute buffers, staging
-rings, prefetch buffers, host-pinned buffers, or `--mlock` pages. The budget is
+It does not account for the KV cache, scheduler compute buffers, the per-thread
+fill bounce buffers, host-pinned buffers, or `--mlock` pages. The budget is
 therefore advisory, not a hard cap. Use `llama_get_memory_breakdown()` and the
 process RSS to check the actual footprint.
 
@@ -92,7 +92,8 @@ short convolutions, clip scales) and the expert tensors (`gate_up`, `down`).
 
 For each layer the cache:
 
-1. reads the layer's tensors from the mmap,
+1. reads the layer's tensors from the model file (a direct read, or the mmap
+   when direct I/O is not available),
 2. writes them into a ring slot,
 3. runs the layer from that slot.
 
@@ -108,10 +109,12 @@ forced a CPU segment and a copy of the gate/up tensors per layer.
 The ring is used when `n_tokens > 1`. Decode reads the host weights. The ring
 is filled by the layer's first streamed op and prefetched `depth` layers ahead.
 
-The bank is either:
+The bank is a CPU-writable buffer:
 
-- SYCL shared USM: the CPU writes it directly and the GPU reads it in place, or
-- a device bank uploaded through the pinned staging ring.
+- SYCL shared USM: the CPU writes it directly and the GPU reads it in place;
+- a host buffer, when the backend has no shared type.
+
+A device-only bank is not supported: the cache disables itself with a warning.
 
 Relevant controls:
 
@@ -209,13 +212,13 @@ be resolved.
 The startup log reports the mode:
 
 ```text
-impl: SYCL0_shared, 24 layers, 699 tensors, 3 slots, 2 fill threads, 1221.70 MiB bank, direct fill
+impl: SYCL0_shared, 24 layers, 700 tensors, 3 slots, 2 fill threads, 1221.70 MiB bank, direct fill
 ```
 
-Direct fill, `-r 3` with `platform_profile=performance`: pp128 14.8, pp256 22.7,
-pp512 30.8, pp1024 35.4 t/s. Alternating runs under the same profile measured
-the mmap fill at pp512 20.4 and pp1024 28.1 t/s, so the direct fill is +51% and
-+26% there. The earlier balanced-profile mmap table was pp128 8.28, pp256 13.29,
+Direct fill, `-r 3` with `platform_profile=performance`, measured at build
+`a60be2a90`: pp128 14.8, pp256 22.7, pp512 30.8, pp1024 35.4 t/s. Alternating
+runs under the same profile measured the mmap fill at pp512 20.4 and pp1024
+28.1 t/s, so the direct fill is +51% and +26% there. The earlier balanced-profile mmap table was pp128 8.28, pp256 13.29,
 pp512 20.33, pp1024 26.35. pp128 has the widest spread, 14.1-15.5 t/s across two
 runs; pp256 spreads by about +/-1.2 t/s. The short completion test still produced
 coherent text.
@@ -304,21 +307,24 @@ in the [README](../../README.md) and
 
 ## Usage
 
-Fastest current configuration on this machine: experts on CPU, attention on
-GPU.
+For prefill on this host, the whole-layer ring is the fastest configuration.
+For interactive chat, the CPU path is faster, because the ring is prefill-only
+and the mixed GPU/CPU context decodes slowly.
+
+The Vulkan CPU-expert configuration (experts on CPU, attention on GPU):
 
 ```sh
 build/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p 512 -n 0 -ngl 99 -ncmoe 99 -r 1
 ```
 
-SYCL streaming cache test:
+SYCL whole-layer ring test:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
 
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p 64 -n 0 -ngl 99 -ncmoe 99 -r 1
+  -p 512 -n 0 -ngl 99 -r 1
 ```
 
 The whole-layer ring is the default. It holds `depth+1` slots, one layer each
@@ -348,6 +354,10 @@ build-sycl/bin/llama-completion -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p "What is the capital of France?" --jinja -st -n 256 \
   -ngl 99 --stream-weights -c 512 -t 10
 ```
+
+This runs the ring; on this host it answers slowly because decode stays on the
+mixed GPU/CPU context. For a fast interactive run use the CPU path:
+`-ngl 0 --no-stream-weights -t 10`.
 
 Vulkan op offload test:
 
@@ -384,7 +394,7 @@ Consequences:
 
 - Use the ring at decode as well; it is prefill-only today.
 - Enforce a full memory budget across the bank, KV cache, compute buffers,
-  staging, and prefetch buffers.
+  and the fill bounce buffers.
 - The direct fill uses one synchronous `pread` stream per fill thread; the drive
   still has headroom, so a deeper queue (io_uring, or more fill threads) may
   help.
