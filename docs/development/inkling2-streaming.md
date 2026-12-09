@@ -27,7 +27,7 @@ VRAM. There, load the weights normally (`--no-stream-weights` or
 SYCL is the preferred backend for the CPU-prefetch / GPU-compute path:
 
 - it has a CPU-writable shared USM bank (`sycl::malloc_shared`),
-- it reports mmap support, so the model can stay in the page cache,
+- it reports mmap support, so the model can stay mmap-backed,
 - it has type-specific q8_0 dequant and expert GEMM paths.
 
 Vulkan works for op offload now, but it has no CPU-writable bank and it is

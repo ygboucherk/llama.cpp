@@ -10,7 +10,8 @@ Scope:
 - SYCL first, Vulkan later;
 - raw bytes as the bank format;
 - per-fill threads with `pread` (or `memcpy` for the mmap fallback), no `io_uring`;
-- hard cap on unreclaimable memory, `LLAMA_PINNED_BUDGET_MIB` (3 GiB target).
+- target a hard cap on unreclaimable memory with `LLAMA_PINNED_BUDGET_MIB`
+  (3 GiB); the current budget is advisory (see 4.6).
 
 The existing expert-only history is documented in
 [inkling2-streaming.md](inkling2-streaming.md).
@@ -110,6 +111,9 @@ full model is larger than RAM; its mapping is reclaimable page cache and the
 runs used swap. The pp1024 run was made while the PC was in use, so it is not a
 clean number. The slice pp8 row predates the current ring and is historical.
 
+The findings below are from the same historical runs; the current ring numbers
+are in the README.
+
 Findings:
 
 - The output head inflated the ring and caused pinned-memory thrash. It is
@@ -165,6 +169,11 @@ Findings:
 - `GGML_SYCL_MMID_CHECK=1` compares the grouped and per-expert outputs on the
   same bank data and logs the first divergence.
 
+The sections below are the original design, kept for the rationale and the
+measurements. The implemented interface is in `src/llama-stream.h`
+(`begin_use()`, `commit_use()`, `copy()`, `reset_prefetch()`); where the text
+and the code differ, the code is authoritative.
+
 ## 1. Why generalize
 
 The ring handles every host-resident weight of a layer assigned to a GPU: the
@@ -198,13 +207,10 @@ Reusable pieces:
 
 Expert-specific pieces that must be generalized:
 
-- `llama_moe_cache_layer_experts()` (`:301`) only returns expert tensors.
-- `build_lookup()` / `build_experts()` (`:1429`, `:1487`) are tied to
-  `MUL_MAT_ID`.
-- `max_batch` and the `prefill` flag (`:554`, `:589`) separate prefill and
-  decode.
-- The single `pf_thread` (`:595`) is one layer deep and joined in `copy()`
-  (`:1240`).
+- `llama_moe_cache_layer_experts()` (removed) only returned expert tensors.
+- `build_lookup()` (removed) and `build_experts()` were tied to `MUL_MAT_ID`.
+- `max_batch` and the `prefill` flag separated prefill and decode.
+- The single `pf_thread` was one layer deep and joined in `copy()`.
 
 ## 3. Terminology
 
@@ -250,24 +256,19 @@ The registry is per device, because each GPU gets its own bank and budget.
 
 ### 4.2 Graph substitution
 
-The central hooks are `build_lora_mm()` and `build_lora_mm_id()`
-(`src/llama-graph.cpp:1809`, `:1885`). Most dense matmuls go through
-`build_lora_mm`; experts go through `build_lora_mm_id`. Add:
-
-```cpp
-w = stream ? stream->get(w) : w;
-```
-
-at the top of both, and replace the current `cached ? moe_cache->get_experts(w) : w`
-with the same helper. Then audit the direct `ggml_mul_mat(ctx0, w, ...)` uses
-that do not go through `build_lora_mm` and route them through the helper.
+The central hooks are `build_lora_mm()` and `build_lora_mm_id()` in
+`src/llama-graph.cpp`. Most dense matmuls go through `build_lora_mm`; experts
+go through `build_lora_mm_id`. Both call `build_stream_weight()` to substitute
+the bank view and `build_stream_commit()` to add the ticket. Direct
+`ggml_mul_mat(ctx0, w, ...)` uses that do not go through these helpers must be
+routed through them.
 
 Three mappings must survive the substitution:
 
 - Hadamard: `build_hadamard_input(w, cur)` and
   `llama_verify_hadamard_graph()` key rotations by the original weight. The
-  registry must expose `orig(bank) -> src`, as the current verify code does
-  for `moe_cache->get_experts()` (`src/llama-context.cpp:37`).
+  registry must expose `orig(bank) -> src`, as `llama_stream_use::view_src`
+  does.
 - LoRA: `get_weight(w)` and `w_s` are keyed by the original weight. Keep the
   original `w` for those lookups, and use the bank view only for the matmul.
 - Type: with raw banks the bank type is the source type, so the graph sees
@@ -348,10 +349,9 @@ At ticket `il`:
 
 Workers read the source tensors and write the bank. With raw banks the read
 and the write are one `memcpy`; Q8_0 is the reference mode where the worker
-reads, dequantizes, quantizes and writes. The existing `condition_rows()`
-(`:345`) and `copy_rows_parallel()` (`:463`) are the starting points. The
-worker pool is sized to the number of cores that are not busy with the CPU
-fallback.
+reads, dequantizes, quantizes and writes. The old `condition_rows()` and
+`copy_rows_parallel()` helpers were the starting points. The worker pool is
+sized to the number of cores that are not busy with the CPU fallback.
 
 The scheduler already orders splits with events: the next split's copies wait
 for the previous split's compute. The ring relies on that ordering to know
@@ -484,8 +484,8 @@ public:
 };
 ```
 
-The existing `llama_moe_cache` can be renamed or wrapped. Keeping the name
-until the dense path is proven avoids a large rename diff.
+The legacy `llama_moe_cache` could have been renamed or wrapped; the unified
+ring replaced it instead.
 
 ## 6. Budget math
 
