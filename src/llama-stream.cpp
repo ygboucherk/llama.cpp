@@ -78,8 +78,7 @@ struct stream_io {
     static constexpr size_t bounce_min = 4u << 20; // per-thread staging buffer
 
     std::unique_ptr<llama_file> file;
-    size_t align  = 0;
-    bool   direct = false;
+    size_t align = 0;
 
 #ifndef _WIN32
     bool open(const std::string & path) {
@@ -92,12 +91,11 @@ struct stream_io {
                 file.reset();
                 return false;
             }
-            align  = file->read_alignment();
-            direct = true;
+            align = file->read_alignment();
         } catch (const std::exception &) {
             file.reset();
         }
-        return direct;
+        return file != nullptr;
     }
 #else
     bool open(const std::string &) {
@@ -111,7 +109,7 @@ struct stream_io {
     }
 
     size_t bounce_size() const {
-        if (!direct) {
+        if (!file) {
             return 0;
         }
         return (std::max(align, bounce_min) + align - 1) & ~(align - 1);
@@ -166,7 +164,6 @@ struct llama_stream_cache::impl {
     ggml_backend_buffer_ptr    buf;
     size_t                     buf_size = 0;
     size_t                     n_tensors = 0;       // streamed tensors, for the log
-    size_t                     n_stream_layers = 0; // layers with streamed tensors, for the log
 
     std::vector<layer> layers;
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, int32_t>> tensor_of; // w -> {il, ip}
@@ -210,8 +207,8 @@ struct llama_stream_cache::impl {
         init_direct_io(model);
 
         LLAMA_LOG_INFO("%s: %s, %zu layers, %zu tensors, %d slots, %d fill threads, %.2f MiB bank, %s fill\n", __func__,
-                ggml_backend_buft_name(buft), n_stream_layers, n_tensors, n_slots, n_fill_threads, buf_size/1024.0/1024.0,
-                io.direct ? "direct" : "mmap");
+                ggml_backend_buft_name(buft), by_layer.size(), n_tensors, n_slots, n_fill_threads, buf_size/1024.0/1024.0,
+                io.file ? "direct" : "mmap");
     }
 
     bool enabled() const {
@@ -249,7 +246,7 @@ struct llama_stream_cache::impl {
 
     // true if the backend can multiply this streamed weight; 1D vectors are read by
     // elementwise ops, which the scheduler checks per op
-    bool stream_supported(ggml_tensor * t, ggml_context * ctx_probe, bool expert) const {
+    bool stream_supported(ggml_tensor * t, ggml_context * ctx_probe, bool expert) {
         ggml_reset(ctx_probe);
         if (expert) {
             ggml_tensor * act = ggml_new_tensor_3d(ctx_probe, GGML_TYPE_F32, t->ne[0], 1, 1);
@@ -316,7 +313,6 @@ struct llama_stream_cache::impl {
         const size_t align = ggml_backend_buft_get_alignment(buft);
         size_t max_layer_bytes = 0;
         n_tensors = 0;
-        n_stream_layers = by_layer.size();
         layers.resize(n_layer);
         for (auto & [il, ts] : by_layer) {
             layer & l = layers[il];
@@ -362,6 +358,10 @@ struct llama_stream_cache::impl {
         return (size_t) slot*l.w.size() + ip;
     }
 
+    int32_t slot_of(int32_t u) const {
+        return u % n_slots;
+    }
+
     // one view per tensor and slot, all pointing into the bank
     bool create_views(const std::map<int32_t, std::vector<ggml_tensor *>> & by_layer, size_t max_layer_bytes) {
         const size_t n_bank_tensors = n_slots*n_tensors + by_layer.size() + 1;
@@ -376,12 +376,13 @@ struct llama_stream_cache::impl {
             return false;
         }
 
-        for (auto & [il, ts] : by_layer) {
+        for (auto & kv : by_layer) {
+            const int32_t il = kv.first;
             layer & l = layers[il];
             l.view.resize((size_t) n_slots*l.w.size());
             for (int32_t s = 0; s < n_slots; ++s) {
-                for (size_t ip = 0; ip < ts.size(); ++ip) {
-                    const ggml_tensor * t = ts[ip];
+                for (size_t ip = 0; ip < l.w.size(); ++ip) {
+                    const ggml_tensor * t = l.w[ip].src;
                     // dense tensors have ne[2] == 1, experts have ne[2] == n_expert, so one view covers both
                     ggml_tensor * v = ggml_new_tensor_3d(ctx_bank.get(), t->type, t->ne[0], t->ne[1], t->ne[2]);
                     GGML_ASSERT(ggml_nbytes(v) == ggml_nbytes(t));
@@ -392,8 +393,8 @@ struct llama_stream_cache::impl {
                     l.view[view_index(l, s, ip)] = v;
                 }
             }
-            for (size_t ip = 0; ip < ts.size(); ++ip) {
-                tensor_of[ts[ip]] = { il, (int32_t) ip };
+            for (size_t ip = 0; ip < l.w.size(); ++ip) {
+                tensor_of[l.w[ip].src] = { il, (int32_t) ip };
             }
         }
         return true;
@@ -457,7 +458,7 @@ struct llama_stream_cache::impl {
 
     // start kernel readahead of the layer source before the copy
     void prefetch_layer(int32_t il) const {
-        if (io.direct) {
+        if (io.file) {
             return; // a direct read must not populate the page cache
         }
         const layer & l = layers[il];
@@ -473,7 +474,7 @@ struct llama_stream_cache::impl {
         ggml_tensor * dst = l.view[view_index(l, slot, ip)];
         const weight & wt = l.w[ip];
         const size_t len = ggml_nbytes(wt.src);
-        if (io.direct && bounce != nullptr && wt.off != (size_t) -1) {
+        if (bounce != nullptr && wt.off != (size_t) -1) {
             if (io.read(wt.off, dst->data, len, bounce, bounce_size) == len) {
                 return;
             }
@@ -520,7 +521,7 @@ struct llama_stream_cache::impl {
             return;
         }
         const int32_t il   = use.layer[u];
-        const int32_t slot = u % n_slots;
+        const int32_t slot = slot_of(u);
         // check the thread first: it may be writing slot_layer[slot]
         if (pf_threads.count(slot) != 0 || slot_layer[slot] == il) {
             return;
@@ -564,7 +565,7 @@ struct llama_stream_cache::impl {
             u = use.last_use;
         }
         const layer & l = layers[il];
-        const int32_t slot = u % n_slots;
+        const int32_t slot = slot_of(u);
         return l.view[view_index(l, slot, it->second.second)];
     }
 
@@ -615,7 +616,7 @@ struct llama_stream_cache::impl {
         }
         GGML_ASSERT(backend_ == backend);
         const int32_t u    = it->second;
-        const int32_t slot = u % n_slots;
+        const int32_t slot = slot_of(u);
         GGML_ASSERT(u >= 0 && u < (int32_t) use.layer.size());
         GGML_ASSERT(use.committed[u]);
 
@@ -664,7 +665,7 @@ void llama_stream_cache::reset_prefetch() {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_stream_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> res;
-    if (pimpl->buf) {
+    if (pimpl->enabled()) {
         res[ggml_backend_buffer_get_type(pimpl->buf.get())] += pimpl->buf_size;
     }
     if (pimpl->buf_host) {
