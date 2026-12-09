@@ -19,7 +19,7 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 | pp512 | 29.92 | 2294 MiB | 9687 MiB |
 | pp1024 | 34.75 | 3496 MiB | 10889 MiB |
 
-Measured on a Debian 13 PC with an Intel Core i5-1235U (Iris Xe, 80 EU) and
+Measured on a Debian 13 laptop with an Intel Core i5-1235U (Iris Xe, 80 EU) and
 8 GB of DDR4.
 
 The ring is 1221.70 MiB in every run; the total grows with the compute
