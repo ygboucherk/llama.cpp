@@ -36,7 +36,7 @@ public:
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, llama_stream_use & use);
 
     // join in-flight prefetch, the bank contents stay valid
-    void reset_prefetch() const;
+    void reset_prefetch();
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
