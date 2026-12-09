@@ -258,10 +258,6 @@ struct llama_stream_cache::impl {
             if (il < 0 || il >= n_layer || model.dev_layer(il) != dev) {
                 continue;
             }
-            // the embedding norm runs before the first block's ticket, so keep it on the host
-            if (bt->kind == LLM_TENSOR_TOKEN_EMBD_NORM) {
-                continue;
-            }
             if (!stream_is_host_weight(t) || !stream_is_contiguous(t)) {
                 continue;
             }
