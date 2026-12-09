@@ -33,6 +33,14 @@ static bool stream_is_contiguous(const ggml_tensor * t) {
     return t->nb[1] == ggml_row_size(t->type, t->ne[0]) && t->nb[2] == t->nb[1]*t->ne[1];
 }
 
+// dense weights are 2D or 1D; experts are 3D over the expert axis
+static bool stream_shape_ok(const ggml_tensor * t, bool expert) {
+    if (t->ne[3] != 1 || t->ne[0] <= 1) {
+        return false;
+    }
+    return expert ? (t->ne[2] > 1 && t->ne[1] > 1) : (t->ne[2] == 1);
+}
+
 // a CPU writable bank lets the prefetch write the weights in place
 static ggml_backend_buffer_type_t stream_shared_buft(ggml_backend_t backend) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
@@ -249,7 +257,7 @@ struct llama_stream_cache::impl {
 
         const std::vector<ggml_tensor *> all = model.tensors();
         for (ggml_tensor * t : all) {
-            // only repeating-block tensors are streamed; the output head and embeddings are not
+            // only repeating-block tensors are streamed; the token embedding and the output head are not
             const llama_model::block_tensor * bt = model.block_tensor_of(t);
             if (bt == nullptr) {
                 continue;
@@ -262,11 +270,7 @@ struct llama_stream_cache::impl {
                 continue;
             }
             const bool expert = llm_tensor_info_for(bt->kind).op == GGML_OP_MUL_MAT_ID;
-            // dense weights are 2D or 1D; experts are 3D over the expert axis
-            if (t->ne[3] != 1 || t->ne[0] <= 1) {
-                continue;
-            }
-            if (expert ? (t->ne[2] <= 1 || t->ne[1] <= 1) : (t->ne[2] != 1)) {
+            if (!stream_shape_ok(t, expert)) {
                 continue;
             }
             if (!stream_supported(t, ctx_probe, expert)) {
