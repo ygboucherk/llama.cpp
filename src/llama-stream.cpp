@@ -98,10 +98,13 @@ struct llama_stream_cache::impl {
     ggml_backend_buffer_type_t buft    = nullptr;
     ggml_backend_buffer_ptr    buf;
     size_t                     buf_size = 0;
+    size_t                     n_tensors = 0;       // streamed tensors, for the log
+    size_t                     n_stream_layers = 0; // layers with streamed tensors, for the log
 
     std::vector<layer> layers;
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, int32_t>> tensor_of; // w -> {il, ip}
     std::vector<ggml_tensor *> tickets; // host I32 [1], one per layer use
+    std::unordered_map<const ggml_tensor *, int32_t> ticket_use; // ticket -> use index
 
     // the ring is keyed by graph use, not by block: a looped graph revisits blocks
     // the per-graph use list lives in llama_stream_use, owned by the graph result
@@ -123,8 +126,31 @@ struct llama_stream_cache::impl {
             LLAMA_LOG_WARN("%s: stream cache is disabled with no_alloc\n", __func__);
             return;
         }
+        if (!init_backend(backends, bufts)) {
+            return;
+        }
 
-        // one GPU for now; the layers of other devices are left alone
+        std::map<int32_t, std::vector<ggml_tensor *>> by_layer;
+        if (!collect_layers(model, by_layer)) {
+            return;
+        }
+        if (!alloc_bank(model, size, depth, by_layer)) {
+            return;
+        }
+        alloc_tickets();
+        init_direct_io(model);
+
+        LLAMA_LOG_INFO("%s: %s, %zu layers, %zu tensors, %d slots, %d fill threads, %.2f MiB bank, %s fill\n", __func__,
+                ggml_backend_buft_name(buft), n_stream_layers, n_tensors, n_slots, n_fill_threads, buf_size/1024.0/1024.0,
+                io_direct ? "direct" : "mmap");
+    }
+
+    bool enabled() const {
+        return buf != nullptr;
+    }
+
+    // one GPU for now; the layers of other devices are left alone
+    bool init_backend(const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts) {
         size_t idev = backends.size();
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -135,7 +161,7 @@ struct llama_stream_cache::impl {
         }
         if (idev == backends.size()) {
             LLAMA_LOG_WARN("%s: stream cache requires a GPU backend\n", __func__);
-            return;
+            return false;
         }
         backend = backends[idev];
         buft    = bufts[idev];
@@ -147,9 +173,13 @@ struct llama_stream_cache::impl {
         } else if (!ggml_backend_buft_is_host(buft)) {
             LLAMA_LOG_WARN("%s: %s has no CPU writable bank, stream cache is disabled\n", __func__,
                     ggml_backend_buft_name(buft));
-            return;
+            return false;
         }
+        return true;
+    }
 
+    // probe the streamable weights and group them by layer
+    bool collect_layers(const llama_model & model, std::map<int32_t, std::vector<ggml_tensor *>> & by_layer) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
 
         ggml_init_params params_probe = {
@@ -163,7 +193,6 @@ struct llama_stream_cache::impl {
         }
 
         const std::vector<ggml_tensor *> all = model.tensors();
-        std::map<int32_t, std::vector<ggml_tensor *>> by_layer;
         for (ggml_tensor * t : all) {
             if (!stream_is_host_weight(t)) {
                 continue;
@@ -203,13 +232,18 @@ struct llama_stream_cache::impl {
         ggml_free(ctx_probe);
         if (by_layer.empty()) {
             LLAMA_LOG_INFO("%s: no host dense or expert weights on the GPU, stream cache is disabled\n", __func__);
-            return;
+            return false;
         }
+        return true;
+    }
 
+    // size the ring from the largest layer, then create one view per tensor and slot
+    bool alloc_bank(const llama_model & model, size_t size, int depth, const std::map<int32_t, std::vector<ggml_tensor *>> & by_layer) {
         const size_t align = ggml_backend_buft_get_alignment(buft);
         std::map<int32_t, std::vector<size_t>> offsets;
         size_t max_layer_bytes = 0;
-        size_t n_tensors = 0;
+        n_tensors = 0;
+        n_stream_layers = by_layer.size();
         for (auto & [il, ts] : by_layer) {
             size_t off = 0;
             for (const ggml_tensor * t : ts) {
@@ -223,19 +257,19 @@ struct llama_stream_cache::impl {
         if (max_layer_bytes == 0 || size < max_layer_bytes) {
             LLAMA_LOG_WARN("%s: stream cache budget of %.2f MiB is too small for a %.2f MiB layer\n", __func__,
                     size/1024.0/1024.0, max_layer_bytes/1024.0/1024.0);
-            return;
+            return false;
         }
 
         const int32_t max_depth = std::max(1, depth);
         n_slots = std::min<int32_t>(max_depth + 1, (int32_t) (size / max_layer_bytes));
         if (n_slots < 1) {
-            return;
+            return false;
         }
         buf_size = (size_t) n_slots*max_layer_bytes;
         buf.reset(ggml_backend_buft_alloc_buffer(buft, buf_size));
         if (!buf) {
             LLAMA_LOG_WARN("%s: failed to allocate the %.2f MiB bank\n", __func__, buf_size/1024.0/1024.0);
-            return;
+            return false;
         }
         ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         ggml_backend_buffer_clear(buf.get(), 0);
@@ -276,6 +310,11 @@ struct llama_stream_cache::impl {
             }
         }
 
+        slot_layer.assign(n_slots, -1);
+        return true;
+    }
+
+    void alloc_tickets() {
         // one ticket per layer use, with headroom for graphs that revisit a layer
         // if a graph needs more, begin_use() keeps the host weight instead
         const size_t max_tickets = 8*((size_t) n_layer + 1);
@@ -297,6 +336,7 @@ struct llama_stream_cache::impl {
             throw std::runtime_error("failed to create the stream ticket context");
         }
         tickets.reserve(max_tickets);
+        ticket_use.reserve(max_tickets);
         for (size_t i = 0; i < max_tickets; ++i) {
             ggml_tensor * t = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_I32, 1);
             t->data = (char *) ggml_backend_buffer_get_base(buf_host.get()) + i*sizeof(int32_t);
@@ -304,10 +344,11 @@ struct llama_stream_cache::impl {
             *(int32_t *) t->data = 0;
             ggml_format_name(t, "stream.ticket.%zu", i);
             tickets.push_back(t);
+            ticket_use[t] = (int32_t) i;
         }
+    }
 
-        slot_layer.assign(n_slots, -1);
-
+    void init_direct_io(const llama_model & model) {
 #ifndef _WIN32
         const char * env_direct = getenv("LLAMA_STREAM_O_DIRECT");
         const bool want_direct = env_direct == nullptr || atoi(env_direct) != 0;
@@ -332,11 +373,9 @@ struct llama_stream_cache::impl {
                 }
             }
         }
+#else
+        GGML_UNUSED(model);
 #endif
-
-        LLAMA_LOG_INFO("%s: %s, %zu layers, %zu tensors, %d slots, %d fill threads, %.2f MiB bank, %s fill\n", __func__,
-                ggml_backend_buft_name(buft), by_layer.size(), n_tensors, n_slots, n_fill_threads, buf_size/1024.0/1024.0,
-                io_direct ? "direct" : "mmap");
     }
 
     ~impl() {
@@ -485,19 +524,18 @@ struct llama_stream_cache::impl {
         }
         const int32_t il = it->second.first;
         // one use per layer per graph: a shared physical layer (loop expansion) must not refill
-        if (il != use.committed_layer) {
-            if (use.next >= (int32_t) tickets.size()) {
+        const int32_t n_uses = (int32_t) use.layer.size();
+        if (use.last_use < 0 || use.layer[use.last_use] != il) {
+            if (n_uses >= (int32_t) tickets.size()) {
                 // out of tickets: keep the host weight for the rest of this graph
                 u = -1;
                 return nullptr;
             }
-            u = use.next++;
-            GGML_ASSERT(u == (int32_t) use.layer.size());
+            u = n_uses;
             use.layer.push_back(il);
-            use.committed_layer = il;
-            use.committed_use   = u;
+            use.last_use = u;
         } else {
-            u = use.committed_use;
+            u = use.last_use;
         }
         const layer & l = layers[il];
         const int32_t slot = u % n_slots;
@@ -512,8 +550,6 @@ struct llama_stream_cache::impl {
         }
         GGML_ASSERT(u < (int32_t) use.layer.size());
         ggml_tensor * ticket = tickets[u];
-        // the copy callback recovers the use index from the ticket value
-        *(int32_t *) ticket->data = u;
         use.committed[u] = true;
         // the get_rows forces the scheduler to start a split and call the copy callback for the host ticket
         ggml_tensor * out = ggml_get_rows(g.ctx0, ticket, ticket);
@@ -521,39 +557,48 @@ struct llama_stream_cache::impl {
         ggml_build_forward_expand(g.gf, out);
     }
 
-    // scheduler copy callback: join the prefetch for this slot, fill it if needed, then start the lookahead
-    bool copy(ggml_backend_t backend_, const ggml_tensor * src, ggml_tensor * dst, llama_stream_use & use) {
-        // only the tickets live in this buffer; their value is the use index
-        if (src->buffer != buf_host.get()) {
-            return false;
-        }
-        GGML_ASSERT(backend_ == backend);
-        const int32_t u    = *(const int32_t *) src->data;
-        const int32_t slot = u % n_slots;
-        GGML_ASSERT(u >= 0 && u < (int32_t) use.layer.size());
-        GGML_ASSERT(use.committed[u]);
-
+    // wait for the prefetch that owns this slot, if any
+    void join_slot(int32_t slot) {
         auto th = pf_threads.find(slot);
         if (th != pf_threads.end()) {
             th->second.join();
             pf_threads.erase(th);
         }
+    }
+
+    // keep the lookahead window full: the first use fills it, later uses add one layer
+    void start_window(const llama_stream_use & use, int32_t u) {
+        const int32_t lookahead = n_slots - 1;
+        if (lookahead <= 0) {
+            return;
+        }
+        if (u == 0) {
+            for (int32_t j = 1; j <= lookahead; ++j) {
+                start_prefetch(use, u + j);
+            }
+        } else {
+            start_prefetch(use, u + lookahead);
+        }
+    }
+
+    // scheduler copy callback: fill the use's slot, then keep the lookahead window full
+    bool copy(ggml_backend_t backend_, const ggml_tensor * src, ggml_tensor * dst, llama_stream_use & use) {
+        const auto it = ticket_use.find(src);
+        if (it == ticket_use.end()) {
+            return false;
+        }
+        GGML_ASSERT(backend_ == backend);
+        const int32_t u    = it->second;
+        const int32_t slot = u % n_slots;
+        GGML_ASSERT(u >= 0 && u < (int32_t) use.layer.size());
+        GGML_ASSERT(use.committed[u]);
+
+        join_slot(slot);
         if (slot_layer[slot] != use.layer[u]) {
             prefetch_layer(use.layer[u]);
             fill_layer(use.layer[u], slot);
         }
-
-        const int32_t lookahead = n_slots - 1;
-        if (lookahead > 0) {
-            if (u == 0) {
-                // the first use has no earlier copy to start the window, fill it here
-                for (int32_t j = 1; j <= lookahead; ++j) {
-                    start_prefetch(use, u + j);
-                }
-            } else {
-                start_prefetch(use, u + lookahead);
-            }
-        }
+        start_window(use, u);
 
         // the ticket value is irrelevant, but the destination must be defined
         const int32_t zero = 0;
@@ -576,7 +621,7 @@ ggml_tensor * llama_stream_cache::begin_use(llama_stream_use & use, const ggml_t
 }
 
 ggml_backend_t llama_stream_cache::backend() const {
-    return pimpl->buf ? pimpl->backend : nullptr;
+    return pimpl->enabled() ? pimpl->backend : nullptr;
 }
 
 void llama_stream_cache::commit_use(const llm_graph_context & g, llama_stream_use & use, int32_t use_idx) const {
