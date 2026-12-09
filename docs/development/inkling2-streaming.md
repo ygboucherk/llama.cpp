@@ -121,6 +121,7 @@ Relevant controls:
 LLAMA_STREAM_CACHE_MIB=<n>   cap on the whole-layer ring, unset = depth only, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n> layers prefetched ahead, default 2
 LLAMA_STREAM_FILL_THREADS=<n> split one layer fill across n threads, default 2
+LLAMA_STREAM_O_DIRECT=0      fill from the mmap instead of a direct file read
 LLAMA_PINNED_BUDGET_MIB=<n>  total pinned budget, caps the ring
 GGML_SYCL_MMVQ_IQ_TILED=1    tiled IQ1_S/Q2_0 dense prefill, 9-64 columns
 GGML_SYCL_XMX_GATHER_TYPES=<mask>  Q2_0/NVFP4 grouped GEMM opt-in (bits 15/16, default off)
@@ -129,8 +130,9 @@ GGML_SYCL_MMID_CHECK=1       compare grouped and per-expert MMID outputs
 ```
 
 `LLAMA_STREAM_FILL_THREADS` splits one layer fill across threads, default 2.
-The source layer is read ahead before the copy, which pulls it into page cache
-without changing the pinned ring.
+With the mmap fill, the source layer is also read ahead before the copy, which
+pulls it into page cache without changing the pinned ring. The direct fill does
+not read ahead, because its whole point is to stay out of the page cache.
 
 The ring stores raw host bytes. There is no CPU conditioning and no Q8_0 or F32
 bank mode.
@@ -167,11 +169,54 @@ not been measured yet.
 
 The prefill prefetch threads read the layers ahead while the current layer
 computes. With depth 2, two layers are in flight: `n+1` from the previous step
-and `n+2`, started while the GPU computes `n`. Each thread copies the layer's
-dense and expert tensors into its ring slot.
+and `n+2`, started while the GPU computes `n`. Each thread fills its ring slot
+from the layer's host tensors.
 
-The ring is filled with `memcpy` from the mmap. The stream cache does not apply
-the `MADV_WILLNEED` / `MADV_DONTNEED` page-cache hints.
+## Direct fill
+
+The fill reads the model file directly (`O_DIRECT`) when the model is a
+single-shard GGUF loaded from a path, and falls back to `memcpy` from the mmap
+otherwise.
+
+The mmap fill goes through the page cache. On this host the model does not fit
+in RAM, so every page that enters the cache evicts something else, and the
+evicted page is often a dirty anonymous page that must be written to the
+swapfile on the same SSD. The fill becomes a read stream mixed with swap
+writes. Measured on this host, cold 256 MiB reads:
+
+```text
+O_DIRECT                2.4 - 2.9 GB/s
+buffered read()         ~1 - 2.5 GB/s
+mmap + memcpy           0.4 - 1.3 GB/s
+```
+
+The SSD is not the limit. The direct fill is implemented as:
+
+- one `llama_file` opened with direct I/O; the alignment comes from
+  `st_blksize` (4096 bytes here),
+- each fill thread reads its tensors with `pread` in 4 MiB chunks through an
+  aligned bounce buffer, so the unaligned tensor edges are handled by the
+  buffer and not by the read,
+- the fallback is per tensor: an unknown file offset, a failed allocation, a
+  short read, or a read error copies that tensor from the mmap instead.
+
+The fd is shared; `pread` does not use the file offset, so the fill threads do
+not race. `MADV_WILLNEED` is skipped in direct mode so the layer is not pulled
+back into page cache. Models with more than one shard, and models loaded from a
+`FILE *` or a gguf context, keep the mmap fill because their file offset cannot
+be resolved.
+
+The startup log reports the mode:
+
+```text
+impl: SYCL0_shared, 24 layers, 699 tensors, 3 slots, 2 fill threads, 1221.70 MiB bank, direct fill
+```
+
+Preliminary result, single `llama-bench -p 512 -n 0 -r 1` runs, same build:
+25.2 and 29.7 t/s, against 20.33 +/- 0.42 t/s for the mmap fill at `-r 3`. A
+controlled alternating A/B has not been run yet, and the host was busy, so
+treat the size of the gain as unconfirmed. The short completion test still
+produced coherent text.
 
 ## Vulkan q8_0 fix
 
@@ -319,7 +364,11 @@ Consequences:
 - Use the ring at decode as well; it is prefill-only today.
 - Enforce a full memory budget across the bank, KV cache, compute buffers,
   staging, and prefetch buffers.
-- Add deeper page-cache and async I/O control.
+- Run the controlled alternating A/B for the direct fill, and measure pp128,
+  pp256 and pp1024 with it.
+- The direct fill uses one synchronous `pread` stream per fill thread; the drive
+  still has headroom, so a deeper queue (io_uring, or more fill threads) may
+  help.
 - Improve the GPU expert GEMM for Q8_0/int8 and add a device-side expert
   schedule.
 - Add a `test-backend-ops` case for non-contiguous q8_0 `MUL_MAT_ID` on Vulkan.

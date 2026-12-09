@@ -811,6 +811,9 @@ struct llama_model {
 
     std::string name = "n/a";
 
+    // path of the first shard, empty when the model was not loaded from a file
+    std::string fname;
+
     llama_hparams hparams = {};
     llama_vocab   vocab;
 
@@ -1024,6 +1027,10 @@ struct llama_model {
     llama_split_mode split_mode() const;
     bool no_alloc() const;
     bool has_mmap() const;
+
+    // file offset of a host tensor inside the model mmap, (size_t) -1 if it is not mapped
+    // or if the model spans more than one shard
+    size_t mmap_offset(const struct ggml_tensor * t) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

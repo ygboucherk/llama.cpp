@@ -18,6 +18,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 namespace {
 
 // a weight that lives in host memory and can be streamed
@@ -77,11 +81,18 @@ struct llama_stream_cache::impl {
     struct layer {
         std::vector<ggml_tensor *> src;  // host weights
         std::vector<ggml_tensor *> view; // [n_slots * src.size()]
+        std::vector<size_t>        off;  // file offset of each src tensor, (size_t) -1 if unknown
     };
 
     int32_t n_slots = 1;
     int32_t n_layer = 0;
     int32_t n_fill_threads = 2; // threads that split one layer fill; env: LLAMA_STREAM_FILL_THREADS
+
+    // the mmap source goes through the page cache, which under memory pressure forces reclaim
+    // and swap writes; reading the file directly avoids that. env: LLAMA_STREAM_O_DIRECT=0 disables
+    std::unique_ptr<llama_file> file_io;
+    size_t                      io_align  = 0;
+    bool                        io_direct = false;
 
     ggml_backend_t             backend = nullptr;
     ggml_backend_buffer_type_t buft    = nullptr;
@@ -244,6 +255,9 @@ struct llama_stream_cache::impl {
         for (auto & [il, ts] : by_layer) {
             layer & l = layers[il];
             l.src = ts;
+            for (const ggml_tensor * t : ts) {
+                l.off.push_back(model.mmap_offset(t));
+            }
             for (int32_t s = 0; s < n_slots; ++s) {
                 for (size_t ip = 0; ip < ts.size(); ++ip) {
                     const ggml_tensor * t = ts[ip];
@@ -294,8 +308,35 @@ struct llama_stream_cache::impl {
 
         slot_layer.assign(n_slots, -1);
 
-        LLAMA_LOG_INFO("%s: %s, %zu layers, %zu tensors, %d slots, %d fill threads, %.2f MiB bank\n", __func__,
-                ggml_backend_buft_name(buft), by_layer.size(), n_tensors, n_slots, n_fill_threads, buf_size/1024.0/1024.0);
+#ifndef _WIN32
+        const char * env_direct = getenv("LLAMA_STREAM_O_DIRECT");
+        const bool want_direct = env_direct == nullptr || atoi(env_direct) != 0;
+        if (want_direct && !model.fname.empty()) {
+            bool mapped = true;
+            for (const auto & l : layers) {
+                for (size_t off : l.off) {
+                    mapped = mapped && off != (size_t) -1;
+                }
+            }
+            if (mapped) {
+                try {
+                    file_io = std::make_unique<llama_file>(model.fname.c_str(), "rb", true);
+                    if (file_io->has_direct_io()) {
+                        io_direct = true;
+                        io_align  = file_io->read_alignment();
+                    } else {
+                        file_io.reset();
+                    }
+                } catch (const std::exception &) {
+                    file_io.reset();
+                }
+            }
+        }
+#endif
+
+        LLAMA_LOG_INFO("%s: %s, %zu layers, %zu tensors, %d slots, %d fill threads, %.2f MiB bank, %s fill\n", __func__,
+                ggml_backend_buft_name(buft), by_layer.size(), n_tensors, n_slots, n_fill_threads, buf_size/1024.0/1024.0,
+                io_direct ? "direct" : "mmap");
     }
 
     ~impl() {
@@ -304,6 +345,9 @@ struct llama_stream_cache::impl {
 
     // start kernel readahead of the layer source before the copy
     void prefetch_layer(int32_t il) const {
+        if (io_direct) {
+            return; // a direct read must not populate the page cache
+        }
         const layer & l = layers[il];
         llama_memory_ranges mr;
         mr.reserve(l.src.size());
@@ -313,15 +357,76 @@ struct llama_stream_cache::impl {
         llama_prefetch(std::move(mr));
     }
 
+    // direct read of [off, off+len); the unaligned edges go through the aligned bounce buffer
+    bool io_read(size_t off, void * dst, size_t len, char * bounce, size_t bounce_size) const {
+#ifndef _WIN32
+        const size_t a   = io_align;
+        const size_t beg = off & ~(a - 1);
+        const size_t end = (off + len + a - 1) & ~(a - 1); // aligned, may pass the end of the file
+        const int    fd  = file_io->file_id();
+        size_t       have = 0;
+        for (size_t done = 0; done < end - beg; ) {
+            const size_t  n   = std::min(bounce_size, end - beg - done);
+            const ssize_t got = pread(fd, bounce, n, (off_t) (beg + done));
+            if (got <= 0) {
+                break;
+            }
+            const size_t sbeg = beg + done;
+            const size_t cbeg = std::max(sbeg, off);
+            const size_t cend = std::min(sbeg + (size_t) got, off + len);
+            if (cbeg < cend) {
+                memcpy((char *) dst + (cbeg - off), bounce + (cbeg - sbeg), cend - cbeg);
+                have = cend - off;
+            }
+            if ((size_t) got < n) {
+                break;
+            }
+            done += n;
+        }
+        return have == len;
+#else
+        GGML_UNUSED(off);
+        GGML_UNUSED(dst);
+        GGML_UNUSED(len);
+        GGML_UNUSED(bounce);
+        GGML_UNUSED(bounce_size);
+        return false;
+#endif
+    }
+
+    void copy_tensor(const layer & l, size_t ip, size_t dst_idx, char * bounce, size_t bounce_size) const {
+        ggml_tensor * dst = l.view[dst_idx];
+        const ggml_tensor * src = l.src[ip];
+        const size_t len = ggml_nbytes(src);
+        if (io_direct && bounce != nullptr && l.off[ip] != (size_t) -1) {
+            if (io_read(l.off[ip], dst->data, len, bounce, bounce_size)) {
+                return;
+            }
+        }
+        memcpy(dst->data, src->data, len);
+    }
+
     // fill the whole slot: dense tensors and all experts of the layer
     void fill_layer(int32_t il, int32_t slot) const {
         const layer & l = layers[il];
         const size_t n = l.src.size();
         auto copy_range = [&](size_t ip0, size_t ip1) {
-            for (size_t ip = ip0; ip < ip1; ++ip) {
-                ggml_tensor * dst = l.view[(size_t) slot*n + ip];
-                memcpy(dst->data, l.src[ip]->data, ggml_nbytes(l.src[ip]));
+            char * bounce = nullptr;
+            size_t bounce_size = 0;
+#ifndef _WIN32
+            if (io_direct) {
+                bounce_size = std::max<size_t>(io_align, 4u << 20);
+                bounce_size = (bounce_size + io_align - 1) & ~(io_align - 1);
+                if (posix_memalign((void **) &bounce, io_align, bounce_size) != 0) {
+                    bounce = nullptr;
+                    bounce_size = 0;
+                }
             }
+#endif
+            for (size_t ip = ip0; ip < ip1; ++ip) {
+                copy_tensor(l, ip, (size_t) slot*n + ip, bounce, bounce_size);
+            }
+            free(bounce);
         };
         const size_t n_workers = std::min<size_t>(n_fill_threads, n);
         if (n_workers <= 1) {

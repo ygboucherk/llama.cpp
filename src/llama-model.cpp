@@ -2624,6 +2624,19 @@ bool llama_model::has_mmap() const {
     return !pimpl->mappings.empty();
 }
 
+size_t llama_model::mmap_offset(const ggml_tensor * t) const {
+    if (t == nullptr || t->data == nullptr || pimpl->mappings.size() != 1) {
+        return (size_t) -1;
+    }
+    const llama_mmap & mapping = *pimpl->mappings[0];
+    const char * base = (const char *) mapping.addr();
+    const char * data = (const char *) t->data;
+    if (data < base || data + ggml_nbytes(t) > base + mapping.size()) {
+        return (size_t) -1;
+    }
+    return (size_t) (data - base);
+}
+
 std::vector<ggml_tensor *> llama_model::tensors() const {
     std::vector<ggml_tensor *> res;
     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
