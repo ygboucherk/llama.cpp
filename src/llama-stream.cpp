@@ -200,7 +200,9 @@ struct llama_stream_cache::impl {
         if (!alloc_bank(model, size, depth, by_layer)) {
             return;
         }
-        alloc_tickets();
+        if (!alloc_tickets()) {
+            return;
+        }
         init_direct_io(model);
 
         LLAMA_LOG_INFO("%s: %s, %zu layers, %zu tensors, %d slots, %d fill threads, %.2f MiB bank, %s fill\n", __func__,
@@ -270,7 +272,8 @@ struct llama_stream_cache::impl {
         };
         ggml_context * ctx_probe = ggml_init(params_probe);
         if (ctx_probe == nullptr) {
-            throw std::runtime_error("failed to create the stream probe context");
+            LLAMA_LOG_WARN("%s: failed to create the stream probe context\n", __func__);
+            return false;
         }
 
         const std::vector<ggml_tensor *> all = model.tensors();
@@ -344,14 +347,21 @@ struct llama_stream_cache::impl {
         ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         ggml_backend_buffer_clear(buf.get(), 0);
 
-        create_views(by_layer, max_layer_bytes);
+        if (!create_views(by_layer, max_layer_bytes)) {
+            return false;
+        }
 
         slot_layer.assign(n_slots, -1);
         return true;
     }
 
+    // index of the bank view of tensor ip in slot s
+    static size_t view_index(const layer & l, int32_t slot, size_t ip) {
+        return (size_t) slot*l.src.size() + ip;
+    }
+
     // one view per tensor and slot, all pointing into the bank
-    void create_views(const std::map<int32_t, std::vector<ggml_tensor *>> & by_layer, size_t max_layer_bytes) {
+    bool create_views(const std::map<int32_t, std::vector<ggml_tensor *>> & by_layer, size_t max_layer_bytes) {
         const size_t n_bank_tensors = n_slots*n_tensors + by_layer.size() + 1;
         ggml_init_params params_bank = {
             /*.mem_size   =*/ n_bank_tensors*ggml_tensor_overhead(),
@@ -360,11 +370,13 @@ struct llama_stream_cache::impl {
         };
         ctx_bank.reset(ggml_init(params_bank));
         if (!ctx_bank) {
-            throw std::runtime_error("failed to create the stream bank context");
+            LLAMA_LOG_WARN("%s: failed to create the stream bank context\n", __func__);
+            return false;
         }
 
         for (auto & [il, ts] : by_layer) {
             layer & l = layers[il];
+            l.view.resize((size_t) n_slots*ts.size());
             for (int32_t s = 0; s < n_slots; ++s) {
                 for (size_t ip = 0; ip < ts.size(); ++ip) {
                     const ggml_tensor * t = ts[ip];
@@ -375,16 +387,17 @@ struct llama_stream_cache::impl {
                     v->buffer = buf.get();
                     GGML_ASSERT(ggml_backend_buffer_init_tensor(buf.get(), v) == GGML_STATUS_SUCCESS);
                     ggml_format_name(v, "stream.%d.%s.%d", il, t->name, s);
-                    l.view.push_back(v);
+                    l.view[view_index(l, s, ip)] = v;
                 }
             }
             for (size_t ip = 0; ip < ts.size(); ++ip) {
                 tensor_of[ts[ip]] = { il, (int32_t) ip };
             }
         }
+        return true;
     }
 
-    void alloc_tickets() {
+    bool alloc_tickets() {
         // one ticket per layer use, with headroom for graphs that revisit a layer
         // if a graph needs more, begin_use() keeps the host weight instead
         const size_t max_tickets = max_uses_per_layer*((size_t) n_layer + 1);
@@ -392,7 +405,8 @@ struct llama_stream_cache::impl {
         buf_host_size = GGML_PAD(max_tickets*sizeof(int32_t), align_host);
         buf_host.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_host_size));
         if (!buf_host) {
-            throw std::runtime_error("failed to allocate the stream tickets");
+            LLAMA_LOG_WARN("%s: failed to allocate the stream tickets\n", __func__);
+            return false;
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
@@ -403,7 +417,8 @@ struct llama_stream_cache::impl {
         };
         ctx_host.reset(ggml_init(params_host));
         if (!ctx_host) {
-            throw std::runtime_error("failed to create the stream ticket context");
+            LLAMA_LOG_WARN("%s: failed to create the stream ticket context\n", __func__);
+            return false;
         }
         tickets.reserve(max_tickets);
         ticket_use.reserve(max_tickets);
@@ -416,6 +431,7 @@ struct llama_stream_cache::impl {
             tickets.push_back(t);
             ticket_use[t] = (int32_t) i;
         }
+        return true;
     }
 
     void init_direct_io(const llama_model & model) {
@@ -451,8 +467,8 @@ struct llama_stream_cache::impl {
         llama_prefetch(std::move(mr));
     }
 
-    void copy_tensor(const layer & l, size_t ip, size_t dst_idx, char * bounce, size_t bounce_size) const {
-        ggml_tensor * dst = l.view[dst_idx];
+    void copy_tensor(const layer & l, size_t ip, int32_t slot, char * bounce, size_t bounce_size) const {
+        ggml_tensor * dst = l.view[view_index(l, slot, ip)];
         const ggml_tensor * src = l.src[ip];
         const size_t len = ggml_nbytes(src);
         if (io.direct && bounce != nullptr && l.off[ip] != (size_t) -1) {
@@ -471,7 +487,7 @@ struct llama_stream_cache::impl {
             size_t bounce_size = 0;
             char * bounce = io.alloc_bounce(&bounce_size);
             for (size_t ip = ip0; ip < ip1; ++ip) {
-                copy_tensor(l, ip, (size_t) slot*n + ip, bounce, bounce_size);
+                copy_tensor(l, ip, slot, bounce, bounce_size);
             }
             stream_io::free_bounce(bounce);
         };
@@ -547,7 +563,7 @@ struct llama_stream_cache::impl {
         }
         const layer & l = layers[il];
         const int32_t slot = u % n_slots;
-        return l.view[(size_t) slot*l.src.size() + it->second.second];
+        return l.view[view_index(l, slot, it->second.second)];
     }
 
     void commit_use(const llm_graph_context & g, llama_stream_use & use, int32_t u) const {
