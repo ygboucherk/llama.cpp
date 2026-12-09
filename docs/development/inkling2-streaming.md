@@ -219,6 +219,25 @@ The earlier mmap table was pp128 8.28, pp256 13.29, pp512 20.33, pp1024 26.35.
 pp256 has the widest spread, about +/-1.2 t/s across runs. The short completion
 test still produced coherent text.
 
+## MMID host schedule
+
+The gate/up and down expert matmuls of one layer use the same router ids, so the
+SYCL backend reads the ids back and counts the routed rows once per layer use,
+not twice. The schedule (ids copy, expert counts and offsets, routed and skipped
+rows, grouped tile schedule) lives in `ggml_sycl_mmid_schedule`.
+
+The schedule is valid only for the split it was built in: a later split can
+reuse the same tensor address, so `matches()` requires the same split uid, ids
+tensor and dims. `begin_split()` records the current split at the top of the
+graph compute.
+
+The host schedule can be refilled only after the previous MMID's device work is
+done, because the grouped GEMM enqueues a copy out of the tile schedule. The
+backend waits once per call, before the first host write (the counting sort or
+the grouped tile schedule), and records the end of the call with a SYCL barrier
+event. Waiting on that event instead of draining the queue keeps the nodes
+between two MMIDs running.
+
 ## Vulkan q8_0 fix
 
 With op offload enabled, Vulkan previously aborted in the large-batch MMID

@@ -5965,25 +5965,21 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
 
     // gate/up and down share the ids, so only the first of the pair pays for the readback and sort
     const int64_t ids_n_tokens = ids->ne[1];
-    const bool ids_cached = ctx.mmid_ids_last == ids &&
-        ctx.mmid_ids_n_as     == n_as &&
-        ctx.mmid_ids_n_ids    == n_ids &&
-        ctx.mmid_ids_n_tokens == ids_n_tokens &&
-        ctx.mmid_ids_nb0      == (int64_t) ids->nb[0] &&
-        ctx.mmid_ids_nb1      == (int64_t) ids->nb[1];
+    const bool ids_cached = ctx.mmid.matches(ids, n_as, n_ids, ids_n_tokens, ids->nb[0], ids->nb[1]);
 
     if (!ids_cached) {
-        ctx.mmid_ids_host.resize(ggml_nbytes(ids));
-        sycl::event ev = stream->memcpy(ctx.mmid_ids_host.data(), (const char *) ids->data, ggml_nbytes(ids));
+        ctx.mmid.ids_host.resize(ggml_nbytes(ids));
+        sycl::event ev = stream->memcpy(ctx.mmid.ids_host.data(), (const char *) ids->data, ggml_nbytes(ids));
         ev.wait();
-        ctx.mmid_ids_last     = ids;
-        ctx.mmid_ids_n_as     = n_as;
-        ctx.mmid_ids_n_ids    = n_ids;
-        ctx.mmid_ids_n_tokens = ids_n_tokens;
-        ctx.mmid_ids_nb0      = ids->nb[0];
-        ctx.mmid_ids_nb1      = ids->nb[1];
+        ctx.mmid.ids      = ids;
+        ctx.mmid.split    = ctx.mmid.cur_split;
+        ctx.mmid.n_as     = n_as;
+        ctx.mmid.n_ids    = n_ids;
+        ctx.mmid.n_tokens = ids_n_tokens;
+        ctx.mmid.nb0      = ids->nb[0];
+        ctx.mmid.nb1      = ids->nb[1];
     }
-    const char * ids_host = ctx.mmid_ids_host.data();
+    const char * ids_host = ctx.mmid.ids_host.data();
     const int64_t t_mm1 = mmid_timing ? ggml_time_us() : 0;
 
     ggml_tensor src0_row = *src0;
@@ -6048,18 +6044,26 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         dst_row.data  =  dst_contiguous.get();
 
         // how many "owned" routed rows to pass to each expert
-        std::vector<int64_t> & expert_row_counts = ctx.mmid_expert_row_counts;
+        std::vector<int64_t> & expert_row_counts = ctx.mmid.expert_row_counts;
         // where each expert's slice starts and the previous ends (row indices, right-exclusive)
-        std::vector<int64_t> & expert_row_offsets = ctx.mmid_expert_row_offsets;
+        std::vector<int64_t> & expert_row_offsets = ctx.mmid.expert_row_offsets;
         // the sources (slot/token pairs) of contiguous rows to guide k_copy_src1_to_contiguous
-        std::vector<mmid_row_mapping> & routed_row_src = ctx.mmid_row_mapping_host;
+        std::vector<mmid_row_mapping> & routed_row_src = ctx.mmid.routed_row_src;
         // the slot/token pairs of the skipped slots, whose dst rows are zeroed
-        std::vector<mmid_row_mapping> & skipped_row_dst = ctx.mmid_skipped_row_dst;
+        std::vector<mmid_row_mapping> & skipped_row_dst = ctx.mmid.skipped_row_dst;
+
+        // the previous MMID may still read the host schedule; wait once, before this call
+        // refills it, but not at the top, so the nodes in between keep the GPU fed
+        bool schedule_waited = false;
+        auto wait_schedule = [&]() {
+            if (!schedule_waited) {
+                ctx.mmid.wait_prev();
+                schedule_waited = true;
+            }
+        };
 
         if (!ids_cached) {
-            // the previous fallback may still read the host row mapping; wait for that call,
-            // not the whole queue, so the nodes in between keep the GPU fed
-            ctx.mmid_wait_prev();
+            wait_schedule();
             mmid_counting_sort_rows(ids, ids_host, n_ids, n_as, n_routed_rows,
                                     expert_row_counts, expert_row_offsets, routed_row_src, skipped_row_dst);
         }
@@ -6126,9 +6130,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         if (ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && nb11 == sizeof(float)*ne10 && nb1 == sizeof(float)*ne0) {
             // the grouped call refills the host tile schedule the previous MMID may still be reading
-            if (ids_cached) {
-                ctx.mmid_wait_prev();
-            }
+            wait_schedule();
             // the grouped GEMM reads the reorder (SoA) layout faster, and the first decode step installs it
             // anyway: install it here already, so prefill does not depend on whether a decode ran before
             if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
@@ -6141,7 +6143,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                                                      (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
                                                      (float *) dst_contiguous.get(),
                                                      expert_row_offsets.data(), n_as, ne01, ne10, n_routed_rows,
-                                                     ctx.mmid_tile_schedule_host, ctx.pool(), stream);
+                                                     ctx.mmid.tile_schedule, ctx.pool(), stream);
         }
 
         if (grouped && getenv("GGML_SYCL_MMID_CHECK") != nullptr) {
@@ -6260,8 +6262,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
 
         // end of this MMID: the next fallback waits for this event instead of the whole queue
-        ctx.mmid_prev_event = stream->memset(dev_row_mapping.get(), 0, sizeof(int32_t));
-        ctx.mmid_prev_valid = true;
+        ctx.mmid.prev_event = stream->ext_oneapi_submit_barrier();
+        ctx.mmid.prev_valid = true;
     }
 }
 catch (sycl::exception const &exc) {
@@ -6997,7 +6999,7 @@ static void sycl_prof_add(const ggml_tensor * node, double us) {
 }
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
-    sycl_ctx->mmid_reset_split();
+    sycl_ctx->mmid.begin_split(cgraph->uid);
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         if (ggml_sycl_is_view_or_noop(node)) {

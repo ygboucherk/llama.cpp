@@ -503,6 +503,52 @@ struct sdpa_partition {
 };
 #endif
 
+// host schedule of one MMID pair: the gate/up and the down matmul share the ids, so the
+// second call reuses the first one's counting sort. The schedule belongs to the split it
+// was built in; a later split can reuse the same tensor address.
+struct ggml_sycl_mmid_schedule {
+    const ggml_tensor * ids       = nullptr;
+    uint64_t             split     = (uint64_t) -1; // split the schedule was built in
+    uint64_t             cur_split = 0;             // split being computed, set by begin_split()
+    uint64_t             split_seq = 0;             // fallback for graphs without a uid
+
+    std::vector<char> ids_host;
+    std::vector<int64_t> expert_row_counts;
+    std::vector<int64_t> expert_row_offsets;
+    std::vector<mmid_row_mapping> routed_row_src;  // rows to gather into src1_contiguous
+    std::vector<mmid_row_mapping> skipped_row_dst; // rows to zero in dst
+    std::vector<ggml_sycl_grouped_gemm_tile> tile_schedule;
+
+    int64_t n_as     = 0;
+    int64_t n_ids    = 0;
+    int64_t n_tokens = 0;
+    int64_t nb0      = 0;
+    int64_t nb1      = 0;
+
+    // completion of the last fallback MMID; the host row mapping and tile schedule can be
+    // refilled only after it, but waiting on this event leaves the intervening nodes running
+    sycl::event prev_event;
+    bool        prev_valid = false;
+
+    void begin_split(uint64_t uid) {
+        // a graph without a uid still needs a distinct split, so fall back to a counter
+        cur_split = uid != 0 ? uid : ++split_seq;
+    }
+
+    bool matches(const ggml_tensor * ids_, int64_t n_as_, int64_t n_ids_, int64_t n_tokens_,
+            int64_t nb0_, int64_t nb1_) const {
+        return split == cur_split && ids == ids_ && n_as == n_as_ && n_ids == n_ids_ &&
+            n_tokens == n_tokens_ && nb0 == nb0_ && nb1 == nb1_;
+    }
+
+    void wait_prev() {
+        if (prev_valid) {
+            prev_event.wait();
+            prev_valid = false;
+        }
+    }
+};
+
 struct ggml_backend_sycl_context {
     int device;
     std::string name;
@@ -581,37 +627,8 @@ struct ggml_backend_sycl_context {
 
     std::unique_ptr<ggml_sycl_pool> host_pools[GGML_SYCL_MAX_DEVICES];
 
-    std::vector<mmid_row_mapping> mmid_row_mapping_host;
-    std::vector<ggml_sycl_grouped_gemm_tile> mmid_tile_schedule_host;
-
-    // host-side counting sort of one layer use: the gate/up and the down matmul share the ids,
-    // so the second call reuses the first one's schedule. Reset at each split.
-    const ggml_tensor * mmid_ids_last = nullptr;
-    std::vector<char> mmid_ids_host;
-    std::vector<int64_t> mmid_expert_row_counts;
-    std::vector<int64_t> mmid_expert_row_offsets;
-    std::vector<mmid_row_mapping> mmid_skipped_row_dst;
-    int64_t mmid_ids_n_as     = 0;
-    int64_t mmid_ids_n_ids    = 0;
-    int64_t mmid_ids_n_tokens = 0;
-    int64_t mmid_ids_nb0      = 0;
-    int64_t mmid_ids_nb1      = 0;
-
-    // completion of the previous fallback MMID; the host row mapping and tile schedule can be
-    // refilled only after it, but waiting on this event leaves the intervening nodes running
-    sycl::event mmid_prev_event;
-    bool        mmid_prev_valid = false;
-
-    void mmid_reset_split() {
-        mmid_ids_last = nullptr;
-    }
-
-    void mmid_wait_prev() {
-        if (mmid_prev_valid) {
-            mmid_prev_event.wait();
-            mmid_prev_valid = false;
-        }
-    }
+    // MMID host schedule, see ggml_sycl_mmid_schedule
+    ggml_sycl_mmid_schedule mmid;
 
     static std::unique_ptr<ggml_sycl_pool> new_pool_for_device(queue_ptr qptr, int device);
 
