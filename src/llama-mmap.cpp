@@ -342,6 +342,11 @@ struct llama_file::impl {
         seek(offset + len, SEEK_SET);
     }
 
+    // the stream fill is POSIX-only; the Windows direct path keeps its own read_aligned_chunk
+    size_t read_at(size_t, void *, size_t, void *, size_t) const {
+        return 0;
+    }
+
     void read_raw(void * ptr, size_t len) {
         if (len == 0) {
             return;
@@ -537,11 +542,44 @@ struct llama_file::impl {
         }
     }
 
+    size_t read_at(size_t offset, void * dest, size_t len, void * buf, size_t buf_size) const {
+        if (fd == -1 || alignment <= 1 || buf == nullptr || buf_size < alignment) {
+            return 0;
+        }
+        const size_t a   = alignment;
+        const size_t beg = offset & ~(a - 1);
+        const size_t end = (offset + len + a - 1) & ~(a - 1); // aligned, may pass the end of the file
+        size_t have = 0;
+        for (size_t done = 0; done < end - beg; ) {
+            const size_t  n   = std::min(buf_size, end - beg - done);
+            const ssize_t got = pread(fd, buf, n, (off_t) (beg + done));
+            if (got <= 0) {
+                break;
+            }
+            const size_t sbeg = beg + done;
+            const size_t cbeg = std::max(sbeg, offset);
+            const size_t cend = std::min(sbeg + (size_t) got, offset + len);
+            if (cbeg < cend) {
+                memcpy(reinterpret_cast<char *>(dest) + (cbeg - offset),
+                       reinterpret_cast<char *>(buf)  + (cbeg - sbeg), cend - cbeg);
+                have = cend - offset;
+            }
+            if ((size_t) got < n) {
+                break;
+            }
+            done += n;
+        }
+        return have;
+    }
+
     void read_aligned_chunk(void * dest, size_t len) {
-        size_t offset = tell();
-        off_t aligned_offset = offset & ~(alignment - 1);
-        off_t offset_from_alignment = offset - aligned_offset;
-        size_t bytes_to_read = (offset_from_alignment + len + alignment - 1) & ~(alignment - 1);
+        if (len == 0) {
+            return;
+        }
+
+        const size_t offset = tell();
+        const size_t offset_from_alignment = offset & (alignment - 1);
+        const size_t bytes_to_read = (offset_from_alignment + len + alignment - 1) & ~(alignment - 1);
 
         // stage through a bounded buffer, so that a large tensor is not held in memory twice while it loads
         const size_t buffer_size = std::min<size_t>(bytes_to_read, LLAMA_DIRECT_IO_BUFFER_SIZE);
@@ -565,20 +603,13 @@ struct llama_file::impl {
         };
         std::unique_ptr<void, aligned_buffer_deleter> buffer(raw_buffer);
 
-        seek(aligned_offset, SEEK_SET);
-
-        size_t skip   = offset_from_alignment;
-        size_t copied = 0;
-        for (size_t done = 0; done < bytes_to_read; ) {
-            const size_t n = std::min(buffer_size, bytes_to_read - done);
-            read_raw_unsafe(buffer.get(), n);
-
-            const size_t count = std::min(n - skip, len - copied);
-            memcpy(reinterpret_cast<char *>(dest) + copied, reinterpret_cast<char *>(buffer.get()) + skip, count);
-
-            copied += count;
-            skip    = 0;
-            done   += n;
+        const size_t copied = read_at(offset, dest, len, buffer.get(), buffer_size);
+        if (copied < len) {
+            if (offset + copied < size) {
+                throw std::runtime_error("unexpectedly reached end of file");
+            }
+            // the file ended inside the requested range: match read_raw_unsafe and pad with zeros
+            memset(reinterpret_cast<char *>(dest) + copied, 0, len - copied);
         }
 
         seek(offset + len, SEEK_SET);
@@ -670,6 +701,9 @@ int llama_file::file_id() const {
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
+size_t llama_file::read_at(size_t offset, void * dest, size_t len, void * buf, size_t buf_size) const {
+    return pimpl->read_at(offset, dest, len, buf, buf_size);
+}
 
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 

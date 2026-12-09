@@ -32,6 +32,11 @@ struct llama_file {
     void read_raw(void * ptr, size_t len);
     void read_raw_unsafe(void * ptr, size_t len);
     void read_aligned_chunk(void * dest, size_t size);
+
+    // read [offset, offset+len) through an aligned staging buffer. uses pread, so the file
+    // can be shared between threads. returns the bytes copied, fewer than len at the end of
+    // the file. buf must be aligned to read_alignment() and at least that large.
+    size_t read_at(size_t offset, void * dest, size_t len, void * buf, size_t buf_size) const;
     uint32_t read_u32();
 
     void write_raw(const void * ptr, size_t len) const;

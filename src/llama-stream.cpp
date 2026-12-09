@@ -18,10 +18,6 @@
 #include <unordered_map>
 #include <vector>
 
-#ifndef _WIN32
-#include <unistd.h>
-#endif
-
 namespace {
 
 // a weight that lives in host memory and can be streamed
@@ -396,49 +392,12 @@ struct llama_stream_cache::impl {
         llama_prefetch(std::move(mr));
     }
 
-    // direct read of [off, off+len); the unaligned edges go through the aligned bounce buffer
-    bool io_read(size_t off, void * dst, size_t len, char * bounce, size_t bounce_size) const {
-#ifndef _WIN32
-        const size_t a   = io_align;
-        const size_t beg = off & ~(a - 1);
-        const size_t end = (off + len + a - 1) & ~(a - 1); // aligned, may pass the end of the file
-        const int    fd  = file_io->file_id();
-        size_t       have = 0;
-        for (size_t done = 0; done < end - beg; ) {
-            const size_t  n   = std::min(bounce_size, end - beg - done);
-            const ssize_t got = pread(fd, bounce, n, (off_t) (beg + done));
-            if (got <= 0) {
-                break;
-            }
-            const size_t sbeg = beg + done;
-            const size_t cbeg = std::max(sbeg, off);
-            const size_t cend = std::min(sbeg + (size_t) got, off + len);
-            if (cbeg < cend) {
-                memcpy((char *) dst + (cbeg - off), bounce + (cbeg - sbeg), cend - cbeg);
-                have = cend - off;
-            }
-            if ((size_t) got < n) {
-                break;
-            }
-            done += n;
-        }
-        return have == len;
-#else
-        GGML_UNUSED(off);
-        GGML_UNUSED(dst);
-        GGML_UNUSED(len);
-        GGML_UNUSED(bounce);
-        GGML_UNUSED(bounce_size);
-        return false;
-#endif
-    }
-
     void copy_tensor(const layer & l, size_t ip, size_t dst_idx, char * bounce, size_t bounce_size) const {
         ggml_tensor * dst = l.view[dst_idx];
         const ggml_tensor * src = l.src[ip];
         const size_t len = ggml_nbytes(src);
         if (io_direct && bounce != nullptr && l.off[ip] != (size_t) -1) {
-            if (io_read(l.off[ip], dst->data, len, bounce, bounce_size)) {
+            if (file_io->read_at(l.off[ip], dst->data, len, bounce, bounce_size) == len) {
                 return;
             }
         }
