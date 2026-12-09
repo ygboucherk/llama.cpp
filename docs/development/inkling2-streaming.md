@@ -212,11 +212,12 @@ The startup log reports the mode:
 impl: SYCL0_shared, 24 layers, 699 tensors, 3 slots, 2 fill threads, 1221.70 MiB bank, direct fill
 ```
 
-Preliminary result, single `llama-bench -p 512 -n 0 -r 1` runs, same build:
-25.2 and 29.7 t/s, against 20.33 +/- 0.42 t/s for the mmap fill at `-r 3`. A
-controlled alternating A/B has not been run yet, and the host was busy, so
-treat the size of the gain as unconfirmed. The short completion test still
-produced coherent text.
+Direct fill, `-r 3` on a quiet host: pp128 13.46, pp256 22.4, pp512 29.92,
+pp1024 34.75 t/s. Alternating runs on the same host measured the mmap fill at
+pp512 18.76 and pp1024 23.73 t/s, so the direct fill is +59% and +46% there.
+The earlier mmap table was pp128 8.28, pp256 13.29, pp512 20.33, pp1024 26.35.
+pp256 has the widest spread, about +/-1.2 t/s across runs. The short completion
+test still produced coherent text.
 
 ## Vulkan q8_0 fix
 
@@ -364,8 +365,6 @@ Consequences:
 - Use the ring at decode as well; it is prefill-only today.
 - Enforce a full memory budget across the bank, KV cache, compute buffers,
   staging, and prefetch buffers.
-- Run the controlled alternating A/B for the direct fill, and measure pp128,
-  pp256 and pp1024 with it.
 - The direct fill uses one synchronous `pread` stream per fill thread; the drive
   still has headroom, so a deeper queue (io_uring, or more fill threads) may
   help.

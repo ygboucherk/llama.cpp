@@ -4,7 +4,7 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), build `6dc97293a`, mmap fill:
+`SYCL0_shared`), build `252ad7c4b`, direct fill:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
@@ -14,25 +14,23 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 8.28 | 1512 MiB | 8905 MiB |
-| pp256 | 13.29 | 1742 MiB | 9136 MiB |
-| pp512 | 20.33 | 2294 MiB | 9687 MiB |
-| pp1024 | 26.35 | 3496 MiB | 10889 MiB |
+| pp128 | 13.46 | 1512 MiB | 8905 MiB |
+| pp256 | 22.4 | 1742 MiB | 9136 MiB |
+| pp512 | 29.92 | 2294 MiB | 9687 MiB |
+| pp1024 | 34.75 | 3496 MiB | 10889 MiB |
 
 The ring is 1221.70 MiB in every run; the total grows with the compute
 buffers. Non-reclaimable is the ring plus the pinned host and device compute and
 context buffers, excluding the mmap model (`CPU_Mapped`). The host has 7.5 GiB
-of RAM and the model is mmap-backed, so these runs are swap-bound. Treat the
-numbers as a lower bound, not a clean throughput measurement: repeat runs spread
-by about ±0.5 t/s, and a warm page cache can be about 5% faster.
+of RAM, so the model stays mmap-backed and the runs remain sensitive to memory
+pressure. Repeat runs spread by about ±0.5 t/s, and pp256 by about ±1.2 t/s.
 
-The table above predates the direct fill. The ring now reads the model file with
-`O_DIRECT` by default instead of copying from the mmap, which avoids the page
-cache reclaim and swap writes that made these runs swap-bound. Preliminary
-single `-r 1` pp512 runs with the direct fill were 25.2 and 29.7 t/s, against
-20.33 +/- 0.42 above; a controlled `-r 3` set has not been run yet, so the size of
-the gain is not confirmed. `LLAMA_STREAM_O_DIRECT=0` restores the mmap fill.
-See `docs/development/inkling2-streaming.md` for the details.
+The fill now reads the model file with `O_DIRECT` instead of copying from the
+mmap, which keeps the ring out of the page cache and avoids the reclaim and
+swap writes that made these runs swap-bound. Alternating runs on the same host,
+`-r 3`: pp512 29.92 (direct) vs 18.76 (mmap), pp1024 34.75 vs 23.73.
+`LLAMA_STREAM_O_DIRECT=0` restores the mmap fill. See
+`docs/development/inkling2-streaming.md` for the details.
 
 This is the recommended setup for this host: `--stream-weights` is enabled and
 op offload is disabled by default. For `llama-bench`, pass `--stream-weights 0`
