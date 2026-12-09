@@ -4,7 +4,7 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), build `252ad7c4b`, direct fill:
+`SYCL0_shared`), build `a60be2a90`, direct fill:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
@@ -14,24 +14,26 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 13.46 | 1512 MiB | 8905 MiB |
-| pp256 | 22.4 | 1742 MiB | 9136 MiB |
-| pp512 | 29.92 | 2294 MiB | 9687 MiB |
-| pp1024 | 34.75 | 3496 MiB | 10889 MiB |
+| pp128 | 14.8 | 1512 MiB | 8905 MiB |
+| pp256 | 22.7 | 1742 MiB | 9136 MiB |
+| pp512 | 30.8 | 2294 MiB | 9687 MiB |
+| pp1024 | 35.4 | 3496 MiB | 10889 MiB |
 
 Measured on a Debian 13 laptop with an Intel Core i5-1235U (Iris Xe, 80 EU) and
-8 GB of DDR4.
+8 GB of DDR4, with `platform_profile=performance` (`powerprofilesctl get` =
+performance). The earlier table was measured under `balanced`.
 
 The ring is 1221.70 MiB in every run; the total grows with the compute
 buffers. Non-reclaimable is the ring plus the pinned host and device compute and
 context buffers, excluding the mmap model (`CPU_Mapped`). The host has 7.5 GiB
 of RAM, so the model stays mmap-backed and the runs remain sensitive to memory
-pressure. Repeat runs spread by about ±0.5 t/s, and pp256 by about ±1.2 t/s.
+pressure. Repeat runs spread by about ±0.5 t/s; pp128 is the noisiest (14.1-15.5
+across two runs) and pp256 spreads by about ±1.2.
 
 The fill now reads the model file with `O_DIRECT` instead of copying from the
 mmap, which keeps the ring out of the page cache and avoids the reclaim and
-swap writes that made these runs swap-bound. Alternating runs on the same host,
-`-r 3`: pp512 29.92 (direct) vs 18.76 (mmap), pp1024 34.75 vs 23.73.
+swap writes that made these runs swap-bound. Alternating runs under the same
+profile, `-r 3`: pp512 30.8 (direct) vs 20.4 (mmap), pp1024 35.4 vs 28.1.
 `LLAMA_STREAM_O_DIRECT=0` restores the mmap fill. See
 `docs/development/inkling2-streaming.md` for the details.
 

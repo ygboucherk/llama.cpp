@@ -212,12 +212,13 @@ The startup log reports the mode:
 impl: SYCL0_shared, 24 layers, 699 tensors, 3 slots, 2 fill threads, 1221.70 MiB bank, direct fill
 ```
 
-Direct fill, `-r 3` on a quiet host: pp128 13.46, pp256 22.4, pp512 29.92,
-pp1024 34.75 t/s. Alternating runs on the same host measured the mmap fill at
-pp512 18.76 and pp1024 23.73 t/s, so the direct fill is +59% and +46% there.
-The earlier mmap table was pp128 8.28, pp256 13.29, pp512 20.33, pp1024 26.35.
-pp256 has the widest spread, about +/-1.2 t/s across runs. The short completion
-test still produced coherent text.
+Direct fill, `-r 3` with `platform_profile=performance`: pp128 14.8, pp256 22.7,
+pp512 30.8, pp1024 35.4 t/s. Alternating runs under the same profile measured
+the mmap fill at pp512 20.4 and pp1024 28.1 t/s, so the direct fill is +51% and
++26% there. The earlier balanced-profile mmap table was pp128 8.28, pp256 13.29,
+pp512 20.33, pp1024 26.35. pp128 has the widest spread, 14.1-15.5 t/s across two
+runs; pp256 spreads by about +/-1.2 t/s. The short completion test still produced
+coherent text.
 
 ## MMID host schedule
 
