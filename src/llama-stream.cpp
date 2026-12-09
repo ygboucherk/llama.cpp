@@ -151,7 +151,7 @@ struct llama_stream_cache::impl {
     // the ring is keyed by graph use, not by block: a looped graph revisits blocks
     // the per-graph use list lives in llama_stream_use, owned by the graph result
     std::vector<int32_t> slot_layer; // layer currently in each ring slot
-    std::map<int32_t, std::thread> pf_threads; // slot -> prefetch thread
+    std::vector<std::thread> pf_threads; // one prefetch thread per slot
 
     ggml_context_ptr ctx_bank;
     ggml_context_ptr ctx_host;
@@ -328,6 +328,7 @@ struct llama_stream_cache::impl {
         }
 
         slot_layer.assign(n_slots, -1);
+        pf_threads.resize(n_slots);
         return true;
     }
 
@@ -501,7 +502,7 @@ struct llama_stream_cache::impl {
         const int32_t il   = use.layer[u];
         const int32_t slot = slot_of(u);
         // check the thread first: it may be writing slot_layer[slot]
-        if (pf_threads.count(slot) != 0 || slot_layer[slot] == il) {
+        if (pf_threads[slot].joinable() || slot_layer[slot] == il) {
             return;
         }
         prefetch_layer(il);
@@ -509,12 +510,11 @@ struct llama_stream_cache::impl {
     }
 
     void reset_prefetch() {
-        for (auto & [slot, th] : pf_threads) {
+        for (auto & th : pf_threads) {
             if (th.joinable()) {
                 th.join();
             }
         }
-        pf_threads.clear();
     }
 
     ggml_tensor * begin_use(llama_stream_use & use, const ggml_tensor * w, int32_t & u) const {
@@ -564,10 +564,9 @@ struct llama_stream_cache::impl {
 
     // wait for the prefetch that owns this slot, if any
     void join_slot(int32_t slot) {
-        auto th = pf_threads.find(slot);
-        if (th != pf_threads.end()) {
-            th->second.join();
-            pf_threads.erase(th);
+        std::thread & th = pf_threads[slot];
+        if (th.joinable()) {
+            th.join();
         }
     }
 
