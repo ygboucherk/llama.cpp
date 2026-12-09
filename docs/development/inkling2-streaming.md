@@ -215,13 +215,68 @@ The startup log reports the mode:
 impl: SYCL0_shared, 24 layers, 700 tensors, 3 slots, 2 fill threads, 1221.70 MiB bank, direct fill
 ```
 
-Direct fill, `-r 3` with `platform_profile=performance`, measured at build
-`a60be2a90`: pp128 14.8, pp256 22.7, pp512 30.8, pp1024 35.4 t/s. Alternating
-runs under the same profile measured the mmap fill at pp512 20.4 and pp1024
-28.1 t/s, so the direct fill is +51% and +26% there. The earlier balanced-profile mmap table was pp128 8.28, pp256 13.29,
-pp512 20.33, pp1024 26.35. pp128 has the widest spread, 14.1-15.5 t/s across two
-runs; pp256 spreads by about +/-1.2 t/s. The short completion test still produced
-coherent text.
+Direct fill, `-r 3` with `platform_profile=performance` and the 8-row
+llama-bench output cap, measured at build `63356604f`: pp128 15.9, pp256 23.1,
+pp512 32.3, pp1024 37.7 t/s. Alternating runs with the same cap measured the
+mmap fill at pp512 22.1 and pp1024 29.1 t/s, so the direct fill is +46% and
++30% there. The earlier balanced-profile mmap table was pp128 8.28, pp256
+13.29, pp512 20.33, pp1024 26.35. pp128 has the widest spread (+/-2.0 t/s in
+this set); pp256 spreads by about +/-1.2 t/s. The short completion test still
+produced coherent text.
+
+## Output reserve (`n_outputs_max`)
+
+`llama_context_params.n_outputs_max` is the maximum number of output rows a
+ubatch may request. 0 means `n_batch`. The context reserves a worst-case graph
+at creation, and the output tensor is `[n_vocab, min(n_tokens, n_outputs_max)]`
+F32. For this model `n_vocab` is 201024, so one row is 786 KiB. The pp graph is
+reserved twice (before and after the tg graph), so the host compute holds about
+two matrices:
+
+| tokens | one matrix | two matrices |
+|---|---:|---:|
+| 128 | 98 MiB | 196 MiB |
+| 256 | 196 MiB | 393 MiB |
+| 512 | 393 MiB | 785 MiB |
+| 1024 | 785 MiB | 1571 MiB |
+
+These rows are reserved, not written. A chat prefill flags only the last token
+(`common_batch_get_one`), so the actual graph writes one row and the rest is a
+high-water allocation the scheduler keeps for the context lifetime.
+
+`llama-bench` and `llama-completion` set `n_outputs_max = 8`. Effects:
+
+- memory: the reserve drops by almost two matrices; the pp set at
+  `platform_profile=performance`, `-r 3` went from 1512/1742/2294/3496 to
+  1330/1376/1568/2030 MiB non-reclaimable, and from 8905/9136/9687/10889 to
+  8723/8769/8961/9423 MiB total. The small residual is the 8-row reserve
+  (about 6 MiB per matrix) plus allocator overhead;
+- throughput: no work is removed. The measured pp numbers moved by a few
+  percent, which is within the host spread, so treat it as memory relief, not
+  a compute speedup;
+- capability: 8 rows per ubatch is one output per sequence plus margin. It is
+  not enough for logits-all, perplexity or per-token embeddings (n_tokens),
+  n_parallel > 8, block speculative (n_parallel * (n_max + 1)), or the
+  LFM3-D1 decision set (16). The value is a contract: a batch that requests
+  more trips the assert in `output_reserve()`;
+- generation length: unaffected. `n_predict` and EOS decide it; a 64-token run
+  with the cap at 8 generated 63 tokens;
+- KV cache: unaffected; it scales with `n_ctx`, not with the output reserve;
+- attention: unaffected. Flash attention changes the attention workspace, not
+  the output head or its logits matrix;
+- precision: unaffected. The logits stay F32 because the sampler consumes
+  `float`; the cap only changes the row count;
+- scope: tool-local, not an API default. The library default stays 0 =
+  `n_batch` for callers that need many outputs. A server should use
+  `n_parallel`, and `n_parallel * (n_max + 1)` for block speculative.
+
+`output_reserve()` also sizes its host logits/embedding buffer from the same
+value, and, when backend samplers are configured, the sampler logits, probs and
+candidate buffers. At 8 those are a few MiB; at `n_batch` they add another
+matrix-sized allocation.
+
+8 rather than 1 leaves a small margin for a single sequence with a
+multi-output step, at about 6 MiB per matrix.
 
 ## MMID host schedule
 
