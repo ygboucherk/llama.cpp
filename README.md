@@ -19,12 +19,17 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 | pp256 | 23.1 | 1376 MiB | 8769 MiB |
 | pp512 | 32.3 | 1568 MiB | 8961 MiB |
 | pp1024 | 37.7 | 2030 MiB | 9423 MiB |
+| pp2048 | 34.8 | 2602 MiB | 9995 MiB |
+| pp2048 -ub 2048 | 36.0 | 3594 MiB | 10987 MiB |
 
 Measured on a Debian 13 laptop with an Intel Core i5-1235U (Iris Xe, 80 EU) and
 8 GB of DDR4, with `platform_profile=performance` (`powerprofilesctl get` =
 performance). The earlier table was measured without the output cap. See the
 Output reserve section in `docs/development/inkling2-streaming.md` for what the
 cap changes.
+
+The `pp2048 -ub 2048` row processes the prompt as one ubatch instead of two; it
+fits only with the output cap.
 
 The ring is 1221.70 MiB in every run; the total grows with the compute
 buffers. Non-reclaimable is the ring plus the pinned host and device compute and

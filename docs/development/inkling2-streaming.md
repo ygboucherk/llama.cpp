@@ -217,12 +217,15 @@ impl: SYCL0_shared, 24 layers, 700 tensors, 3 slots, 2 fill threads, 1221.70 MiB
 
 Direct fill, `-r 3` with `platform_profile=performance` and the 8-row
 llama-bench output cap, measured at build `63356604f`: pp128 15.9, pp256 23.1,
-pp512 32.3, pp1024 37.7 t/s. Alternating runs with the same cap measured the
-mmap fill at pp512 22.1 and pp1024 29.1 t/s, so the direct fill is +46% and
-+30% there. The earlier balanced-profile mmap table was pp128 8.28, pp256
-13.29, pp512 20.33, pp1024 26.35. pp128 has the widest spread (+/-2.0 t/s in
-this set); pp256 spreads by about +/-1.2 t/s. The short completion test still
-produced coherent text.
+pp512 32.3, pp1024 37.7, pp2048 34.8 t/s. Alternating runs with the same cap
+measured the mmap fill at pp512 22.1 and pp1024 29.1 t/s, so the direct fill is
++46% and +30% there. The earlier balanced-profile mmap table was pp128 8.28,
+pp256 13.29, pp512 20.33, pp1024 26.35. pp128 has the widest spread (+/-2.0 t/s
+in this set); pp256 spreads by about +/-1.2 t/s. pp2048 is processed as two
+ubatches of 1024 by default, so its per-expert width matches pp1024 and the
+larger KV and attention explain the lower rate. With `-ub 2048` it reaches
+36.0 t/s at 3594 MiB non-reclaimable, only +3% over the default because the
+pass is fill-bound. The short completion test still produced coherent text.
 
 ## Output reserve (`n_outputs_max`)
 
