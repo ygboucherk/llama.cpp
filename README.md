@@ -4,7 +4,7 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), build `affedd045`:
+`SYCL0_shared`), build `6dc97293a`:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
@@ -14,16 +14,17 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 8.01 | 1512 MiB | 8905 MiB |
-| pp256 | 13.47 | 1742 MiB | 9136 MiB |
-| pp512 | 20.32 | 2294 MiB | 9687 MiB |
-| pp1024 | 25.84 | 3496 MiB | 10889 MiB |
+| pp128 | 8.28 | 1512 MiB | 8905 MiB |
+| pp256 | 13.29 | 1742 MiB | 9136 MiB |
+| pp512 | 20.33 | 2294 MiB | 9687 MiB |
+| pp1024 | 26.35 | 3496 MiB | 10889 MiB |
 
 The ring is 1221.70 MiB in every run; the total grows with the compute
 buffers. Non-reclaimable is the ring plus the pinned host and device compute and
 context buffers, excluding the mmap model (`CPU_Mapped`). The host has 7.5 GiB
 of RAM and the model is mmap-backed, so these runs are swap-bound. Treat the
-numbers as a lower bound, not a clean throughput measurement.
+numbers as a lower bound, not a clean throughput measurement: repeat runs spread
+by about ±0.5 t/s, and a warm page cache can be about 5% faster.
 
 This is the recommended setup for this host: `--stream-weights` is enabled and
 op offload is disabled by default. For `llama-bench`, pass `--stream-weights 0`
