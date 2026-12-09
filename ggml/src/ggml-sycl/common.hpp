@@ -584,6 +584,35 @@ struct ggml_backend_sycl_context {
     std::vector<mmid_row_mapping> mmid_row_mapping_host;
     std::vector<ggml_sycl_grouped_gemm_tile> mmid_tile_schedule_host;
 
+    // host-side counting sort of one layer use: the gate/up and the down matmul share the ids,
+    // so the second call reuses the first one's schedule. Reset at each split.
+    const ggml_tensor * mmid_ids_last = nullptr;
+    std::vector<char> mmid_ids_host;
+    std::vector<int64_t> mmid_expert_row_counts;
+    std::vector<int64_t> mmid_expert_row_offsets;
+    std::vector<mmid_row_mapping> mmid_skipped_row_dst;
+    int64_t mmid_ids_n_as     = 0;
+    int64_t mmid_ids_n_ids    = 0;
+    int64_t mmid_ids_n_tokens = 0;
+    int64_t mmid_ids_nb0      = 0;
+    int64_t mmid_ids_nb1      = 0;
+
+    // completion of the previous fallback MMID; the host row mapping and tile schedule can be
+    // refilled only after it, but waiting on this event leaves the intervening nodes running
+    sycl::event mmid_prev_event;
+    bool        mmid_prev_valid = false;
+
+    void mmid_reset_split() {
+        mmid_ids_last = nullptr;
+    }
+
+    void mmid_wait_prev() {
+        if (mmid_prev_valid) {
+            mmid_prev_event.wait();
+            mmid_prev_valid = false;
+        }
+    }
+
     static std::unique_ptr<ggml_sycl_pool> new_pool_for_device(queue_ptr qptr, int device);
 
     static std::unique_ptr<ggml_sycl_pool> new_pool_for_host(queue_ptr qptr, int device);

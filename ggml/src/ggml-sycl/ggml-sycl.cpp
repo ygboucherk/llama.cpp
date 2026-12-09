@@ -5963,16 +5963,27 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     const bool   mmid_timing = getenv("GGML_SYCL_MMID_TIMING") != nullptr;
     const int64_t t_mm0 = mmid_timing ? ggml_time_us() : 0;
 
-    std::vector<char> ids_host(ggml_nbytes(ids));
-    const char * ids_dev = (const char *) ids->data;
+    // gate/up and down share the ids, so only the first of the pair pays for the readback and sort
+    const int64_t ids_n_tokens = ids->ne[1];
+    const bool ids_cached = ctx.mmid_ids_last == ids &&
+        ctx.mmid_ids_n_as     == n_as &&
+        ctx.mmid_ids_n_ids    == n_ids &&
+        ctx.mmid_ids_n_tokens == ids_n_tokens &&
+        ctx.mmid_ids_nb0      == (int64_t) ids->nb[0] &&
+        ctx.mmid_ids_nb1      == (int64_t) ids->nb[1];
 
-    SYCL_CHECK(CHECK_TRY_ERROR(
-        stream->memcpy(ids_host.data(), ids_dev, ggml_nbytes(ids))));
-
-    // also ensures ctx.mmid_row_mapping_host and ctx.mmid_tile_schedule_host are drained before we
-    // refill them: the grouped GEMM enqueues an async copy out of the tile schedule, so removing
-    // this wait would let the next node overwrite a buffer the device is still reading
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+    if (!ids_cached) {
+        ctx.mmid_ids_host.resize(ggml_nbytes(ids));
+        sycl::event ev = stream->memcpy(ctx.mmid_ids_host.data(), (const char *) ids->data, ggml_nbytes(ids));
+        ev.wait();
+        ctx.mmid_ids_last     = ids;
+        ctx.mmid_ids_n_as     = n_as;
+        ctx.mmid_ids_n_ids    = n_ids;
+        ctx.mmid_ids_n_tokens = ids_n_tokens;
+        ctx.mmid_ids_nb0      = ids->nb[0];
+        ctx.mmid_ids_nb1      = ids->nb[1];
+    }
+    const char * ids_host = ctx.mmid_ids_host.data();
     const int64_t t_mm1 = mmid_timing ? ggml_time_us() : 0;
 
     ggml_tensor src0_row = *src0;
@@ -6001,7 +6012,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     if (ne12 == 1) {
         for (int64_t iid1 = 0; iid1 < ids->ne[1]; iid1++) {
             for (int64_t id = 0; id < n_ids; id++) {
-                const int32_t i02 = *(const int32_t *) (ids_host.data() + iid1*ids->nb[1] + id*ids->nb[0]);
+                const int32_t i02 = *(const int32_t *) (ids_host + iid1*ids->nb[1] + id*ids->nb[0]);
                 GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
 
                 const int64_t i11 = id % ne11;
@@ -6037,16 +6048,21 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         dst_row.data  =  dst_contiguous.get();
 
         // how many "owned" routed rows to pass to each expert
-        std::vector<int64_t> expert_row_counts;
+        std::vector<int64_t> & expert_row_counts = ctx.mmid_expert_row_counts;
         // where each expert's slice starts and the previous ends (row indices, right-exclusive)
-        std::vector<int64_t> expert_row_offsets;
+        std::vector<int64_t> & expert_row_offsets = ctx.mmid_expert_row_offsets;
         // the sources (slot/token pairs) of contiguous rows to guide k_copy_src1_to_contiguous
         std::vector<mmid_row_mapping> & routed_row_src = ctx.mmid_row_mapping_host;
         // the slot/token pairs of the skipped slots, whose dst rows are zeroed
-        std::vector<mmid_row_mapping> skipped_row_dst;
+        std::vector<mmid_row_mapping> & skipped_row_dst = ctx.mmid_skipped_row_dst;
 
-        mmid_counting_sort_rows(ids, ids_host.data(), n_ids, n_as, n_routed_rows,
-                                expert_row_counts, expert_row_offsets, routed_row_src, skipped_row_dst);
+        if (!ids_cached) {
+            // the previous fallback may still read the host row mapping; wait for that call,
+            // not the whole queue, so the nodes in between keep the GPU fed
+            ctx.mmid_wait_prev();
+            mmid_counting_sort_rows(ids, ids_host, n_ids, n_as, n_routed_rows,
+                                    expert_row_counts, expert_row_offsets, routed_row_src, skipped_row_dst);
+        }
 
         const int64_t n_valid_rows = (int64_t) routed_row_src.size();
         const bool dp4a = dp4a_supported && n_valid_rows > 0;
@@ -6075,7 +6091,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                         k_zero_dst_rows(dst_original, dev_skipped_get, ne0, nb1, nb2, item_ct1);
                     });
             });
-            SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
         }
 
         if (n_valid_rows > 0) {
@@ -6110,6 +6125,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         bool grouped = false;
         if (ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && nb11 == sizeof(float)*ne10 && nb1 == sizeof(float)*ne0) {
+            // the grouped call refills the host tile schedule the previous MMID may still be reading
+            if (ids_cached) {
+                ctx.mmid_wait_prev();
+            }
             // the grouped GEMM reads the reorder (SoA) layout faster, and the first decode step installs it
             // anyway: install it here already, so prefill does not depend on whether a decode ran before
             if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
@@ -6239,6 +6258,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                     });
             });
         }
+
+        // end of this MMID: the next fallback waits for this event instead of the whole queue
+        ctx.mmid_prev_event = stream->memset(dev_row_mapping.get(), 0, sizeof(int32_t));
+        ctx.mmid_prev_valid = true;
     }
 }
 catch (sycl::exception const &exc) {
@@ -6974,6 +6997,7 @@ static void sycl_prof_add(const ggml_tensor * node, double us) {
 }
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+    sycl_ctx->mmid_reset_split();
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         if (ggml_sycl_is_view_or_noop(node)) {
