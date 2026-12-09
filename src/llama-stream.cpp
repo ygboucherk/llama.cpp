@@ -141,11 +141,15 @@ struct stream_io {
 }
 
 struct llama_stream_cache::impl {
+    struct weight {
+        ggml_tensor * src      = nullptr;
+        size_t        off      = (size_t) -1; // file offset, -1 if unknown
+        size_t        slot_off = 0;           // byte offset inside a slot
+    };
+
     struct layer {
-        std::vector<ggml_tensor *> src;  // host weights
-        std::vector<ggml_tensor *> view; // [n_slots * src.size()]
-        std::vector<size_t>        off;      // file offset of each src tensor, (size_t) -1 if unknown
-        std::vector<size_t>        slot_off; // byte offset of each src tensor inside a slot
+        std::vector<weight>        w;    // one entry per streamed tensor
+        std::vector<ggml_tensor *> view; // [n_slots * w.size()]
     };
 
     int32_t n_slots = 1;
@@ -316,11 +320,9 @@ struct llama_stream_cache::impl {
         layers.resize(n_layer);
         for (auto & [il, ts] : by_layer) {
             layer & l = layers[il];
-            l.src = ts;
             size_t off = 0;
-            for (const ggml_tensor * t : ts) {
-                l.slot_off.push_back(off);
-                l.off.push_back(model.mmap_offset(t));
+            for (ggml_tensor * t : ts) {
+                l.w.push_back({ t, model.mmap_offset(t), off });
                 off += GGML_PAD(ggml_nbytes(t), align);
             }
             // one slot is the largest layer (dense + experts); smaller layers leave the rest unused
@@ -357,7 +359,7 @@ struct llama_stream_cache::impl {
 
     // index of the bank view of tensor ip in slot s
     static size_t view_index(const layer & l, int32_t slot, size_t ip) {
-        return (size_t) slot*l.src.size() + ip;
+        return (size_t) slot*l.w.size() + ip;
     }
 
     // one view per tensor and slot, all pointing into the bank
@@ -376,14 +378,14 @@ struct llama_stream_cache::impl {
 
         for (auto & [il, ts] : by_layer) {
             layer & l = layers[il];
-            l.view.resize((size_t) n_slots*ts.size());
+            l.view.resize((size_t) n_slots*l.w.size());
             for (int32_t s = 0; s < n_slots; ++s) {
                 for (size_t ip = 0; ip < ts.size(); ++ip) {
                     const ggml_tensor * t = ts[ip];
                     // dense tensors have ne[2] == 1, experts have ne[2] == n_expert, so one view covers both
                     ggml_tensor * v = ggml_new_tensor_3d(ctx_bank.get(), t->type, t->ne[0], t->ne[1], t->ne[2]);
                     GGML_ASSERT(ggml_nbytes(v) == ggml_nbytes(t));
-                    v->data = (char *) ggml_backend_buffer_get_base(buf.get()) + (size_t) s*max_layer_bytes + l.slot_off[ip];
+                    v->data = (char *) ggml_backend_buffer_get_base(buf.get()) + (size_t) s*max_layer_bytes + l.w[ip].slot_off;
                     v->buffer = buf.get();
                     GGML_ASSERT(ggml_backend_buffer_init_tensor(buf.get(), v) == GGML_STATUS_SUCCESS);
                     ggml_format_name(v, "stream.%d.%s.%d", il, t->name, s);
@@ -440,8 +442,8 @@ struct llama_stream_cache::impl {
             return;
         }
         for (const auto & l : layers) {
-            for (size_t off : l.off) {
-                if (off == (size_t) -1) {
+            for (const weight & wt : l.w) {
+                if (wt.off == (size_t) -1) {
                     return;
                 }
             }
@@ -460,29 +462,29 @@ struct llama_stream_cache::impl {
         }
         const layer & l = layers[il];
         llama_memory_ranges mr;
-        mr.reserve(l.src.size());
-        for (const ggml_tensor * t : l.src) {
-            mr.push_back({ t->data, ggml_nbytes(t) });
+        mr.reserve(l.w.size());
+        for (const weight & wt : l.w) {
+            mr.push_back({ wt.src->data, ggml_nbytes(wt.src) });
         }
         llama_prefetch(std::move(mr));
     }
 
     void copy_tensor(const layer & l, size_t ip, int32_t slot, char * bounce, size_t bounce_size) const {
         ggml_tensor * dst = l.view[view_index(l, slot, ip)];
-        const ggml_tensor * src = l.src[ip];
-        const size_t len = ggml_nbytes(src);
-        if (io.direct && bounce != nullptr && l.off[ip] != (size_t) -1) {
-            if (io.read(l.off[ip], dst->data, len, bounce, bounce_size) == len) {
+        const weight & wt = l.w[ip];
+        const size_t len = ggml_nbytes(wt.src);
+        if (io.direct && bounce != nullptr && wt.off != (size_t) -1) {
+            if (io.read(wt.off, dst->data, len, bounce, bounce_size) == len) {
                 return;
             }
         }
-        memcpy(dst->data, src->data, len);
+        memcpy(dst->data, wt.src->data, len);
     }
 
     // fill the whole slot: dense tensors and all experts of the layer
     void fill_layer(int32_t il, int32_t slot) {
         const layer & l = layers[il];
-        const size_t n = l.src.size();
+        const size_t n = l.w.size();
         auto copy_range = [&](size_t ip0, size_t ip1) {
             size_t bounce_size = 0;
             char * bounce = io.alloc_bounce(&bounce_size);
