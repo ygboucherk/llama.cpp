@@ -1359,6 +1359,8 @@ struct cmd_params_instance {
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
         cparams.swa_full        = false;
+        // the pp/tg tests produce one output per sequence; do not reserve logits for the whole ubatch
+        cparams.n_outputs_max   = 8;
 
         return cparams;
     }
