@@ -5837,15 +5837,6 @@ static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) 
            src1->nb[1] == sizeof(float)*src1->ne[0] && dst->nb[1] == sizeof(float)*dst->ne[0];
 }
 
-static bool ggml_sycl_mmid_dp4a_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char * env = getenv("GGML_SYCL_MMID_DP4A");
-        enabled = env != NULL && atoi(env) != 0;
-    }
-    return enabled != 0;
-}
-
 // GGML_SYCL_MMID_TIMING: time the fallback MoE path, the host round trip is the only stage the GPU cannot overlap
 struct ggml_sycl_mmid_timing {
     std::atomic<int64_t> t_wait{0};
@@ -6035,15 +6026,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
     } else {
         const int64_t n_routed_rows = ids->ne[1] * n_ids;
-        const int src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
-        const size_t q8_row_bytes = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
-        // the dp4a kernel reads the staging buffer as f32; its rows are only
-        // correct for an f32 src1 (a q8_0 row is copied there as bytes)
-        const bool dp4a_supported = ggml_sycl_mmid_dp4a_enabled() && src1->type == GGML_TYPE_F32 &&
-            ggml_sycl_mul_mat_vec_q_2d_tiled_supported(src0->type, (int) ne10);
 
         ggml_sycl_pool_alloc<char> src1_contiguous(ctx.pool(), sizeof(float)*n_routed_rows*ne10);
-        ggml_sycl_pool_alloc<char>  dst_contiguous(ctx.pool(), dp4a_supported ? 0 : sizeof(float)*n_routed_rows*ne0);
+        ggml_sycl_pool_alloc<char>  dst_contiguous(ctx.pool(), sizeof(float)*n_routed_rows*ne0);
 
         src1_row.data = src1_contiguous.get();
         dst_row.data  =  dst_contiguous.get();
@@ -6074,7 +6059,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
 
         const int64_t n_valid_rows = (int64_t) routed_row_src.size();
-        const bool dp4a = dp4a_supported && n_valid_rows > 0;
         const int64_t t_mm2 = mmid_timing ? ggml_time_us() : 0;
 
         ggml_sycl_pool_alloc<mmid_row_mapping> dev_row_mapping(ctx.pool(), n_routed_rows);
@@ -6121,14 +6105,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                             item_ct1);
                     });
             });
-        }
-
-        // non-XMX expert GEMM: 8x8 tiled dp4a with both weight and activation tiles
-        // in local memory. GGML_SYCL_MMID_DP4A=1 opts in.
-        ggml_sycl_pool_alloc<char> src1_q8(ctx.pool(), dp4a ? (size_t) n_routed_rows * q8_row_bytes : 0);
-        if (dp4a) {
-            quantize_row_q8_1_sycl<quantize_q8_1>((const float *) src1_contiguous.get(), src1_q8.get(),
-                (int) ne10, (int) n_routed_rows, src1_padded_cols, stream);
         }
 
         bool grouped = false;
@@ -6225,16 +6201,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             dst_row.nb[2] = num_src1_rows*nb1;
             dst_row.nb[3] = num_src1_rows*nb1;
 
-            if (dp4a) {
-                const int stride_col_y = src1_padded_cols / QK8_1;
-                const char * vy_e = src1_q8.get() + expert_row_offset*q8_row_bytes;
-                if (ggml_sycl_mul_mat_vec_q_2d_tiled_id(src0->type, src0_original + i02*nb02,
-                        vy_e, dev_row_mapping.get() + expert_row_offset, dst_original, nb1, nb2,
-                        (int) ne10, (int) ne01, (int) num_src1_rows, stride_col_y, stream)) {
-                    continue;
-                }
-            }
-
             ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row);
         }
 
@@ -6246,7 +6212,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             g_mmid_timing.t_total  += t_mm3 - t_mm0;
             g_mmid_timing.n_calls  += 1;
         }
-        if (n_valid_rows > 0 && !dp4a) {
+        if (n_valid_rows > 0) {
             sycl::range<3> block_dims(1, 1, std::min((unsigned int)ne0, max_work_group_size));
             sycl::range<3> grid_dims(1, 1, n_valid_rows);
             stream->submit([&](sycl::handler &cgh) {
@@ -6973,7 +6939,8 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
 }
 
 
-// TEMPORARY profiling (GGML_SYCL_PROF=1): serialized per-op timing
+#ifdef GGML_SYCL_PROF
+// Compile with GGML_SYCL_PROF=ON; runtime GGML_SYCL_PROF=1 enables it.
 struct sycl_prof_entry { char key[96]; double us; long n; };
 static sycl_prof_entry g_sycl_prof[512];
 static int g_sycl_prof_n = 0;
@@ -7002,6 +6969,7 @@ static void sycl_prof_add(const ggml_tensor * node, double us) {
         g_sycl_prof[g_sycl_prof_n].us = us; g_sycl_prof[g_sycl_prof_n].n = 1; g_sycl_prof_n++;
     }
 }
+#endif // GGML_SYCL_PROF
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     sycl_ctx->mmid.begin_split(cgraph->uid);
@@ -7123,17 +7091,21 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
+#ifdef GGML_SYCL_PROF
         if (g_sycl_prof_on < 0) {
             const char * env = getenv("GGML_SYCL_PROF");
             g_sycl_prof_on = env != NULL && atoi(env) != 0;
             if (g_sycl_prof_on) atexit(sycl_prof_dump);
         }
         const int64_t pt0 = g_sycl_prof_on ? ggml_time_us() : 0;
+#endif
         bool ok = ggml_sycl_compute_forward(*sycl_ctx, node);
+#ifdef GGML_SYCL_PROF
         if (g_sycl_prof_on) {
             sycl_ctx->stream()->wait();
             sycl_prof_add(node, (double) (ggml_time_us() - pt0));
         }
+#endif
         if (!ok) {
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
         }

@@ -1,0 +1,182 @@
+# Inkling 2 SYCL spaghetti audit
+
+Scope: branch `despaghettify-alderlake-4` (3f72fe2bb) against the origin/master
+merge base e50c254a2. The branch is 107 commits and ~13k added lines, so this
+audit focuses on the fork's own code: the SYCL backend additions, the MMID
+paths, the streaming ring, and the Inkling 2 graph glue. Upstream code that the
+fork only touches in passing is listed separately.
+
+Method: diff stat, function length scan, control-flow read of the large
+functions, duplicate-predicate search, and the known failures recorded in
+`inkling2-sycl-gemm-audit.md`.
+
+## P0: remove or fix now
+
+### 1. The opt-in 2D MMID dp4a path is known wrong and still shipped
+
+- `ggml/src/ggml-sycl/mmvq.cpp:527` kernel, `:651` supported, `:662` id
+- `ggml/src/ggml-sycl/ggml-sycl.cpp:6042` eligibility, `:6129` quantize, `:6231` call
+
+`GGML_SYCL_MMID_DP4A=1` enables a 2D tiled MMID kernel that the GEMM audit
+already recorded as numerically wrong (with F32 gate_up and with Q8_0 down).
+It is off by default, so it is dead weight with a trap. About 180 lines plus
+two type switches. Remove it; if a fused dp4a MMID is wanted later, write it
+against the current row-map design and test it.
+
+### 2. Temporary profiling globals
+
+- `ggml/src/ggml-sycl/ggml-sycl.cpp:6976` (`TEMPORARY profiling`), `:7126`
+
+A fixed `g_sycl_prof[512]` array, a global counter, an O(n^2) sort, and a
+`GGML_SYCL_PROF` env check in the op dispatch. It serializes timing and is
+labelled temporary. Move it behind a compile-time debug option or delete it.
+
+### 3. Three type switches for the tiled kernels
+
+- `mmvq.cpp:426` `ncols_supports_type`
+- `mmvq.cpp:651` `2d_tiled_supported`
+- `mmvq.cpp:704` `ncols_tiled` dispatch
+- `mmvq.cpp:2583` `op_mul_mat_vec_q` (tiled block at the top)
+
+The same `{Q2_0, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S}` list and the same
+`{qk, qi, block, vdr, dot, MAX_BLOCKS}` instantiation appear three times. One
+table keyed by type, with the max-blocks and dot pointer, would remove the
+copy-paste and make a new type a one-line change.
+
+## P1: split or centralize
+
+### 4. `ggml_sycl_mul_mat_id` is a 406-line multi-path function
+
+- `ggml-sycl.cpp:5868`
+
+One function contains the decode fused path, the XMX device schedule, the
+Q8_0-to-F32 conversion, the ids cache, the host counting sort, the skipped-row
+zero, the dp4a path, the grouped path, the per-expert loop, the timing block,
+and the dst copy-back. The `ne12 == 1` branch and the `else` branch share
+almost no code. Split into a small dispatcher plus helpers:
+`mmid_try_device_sched`, `mmid_prepare_compact`, `mmid_run_dp4a`,
+`mmid_run_grouped`, `mmid_run_per_expert`, `mmid_copy_back`.
+
+### 5. MMID eligibility predicates mirror the dispatch
+
+- `ggml-sycl.cpp:5695` `mmvq_eligible`, `:5715` `should_use_mmvq`
+- `:5830` `device_sched_eligible`
+- `:7244` `needs_sync`, `:7262` `reorders_src0` (`mirrors the paths ...`)
+
+`needs_sync` and `reorders_src0` exist only for graph capture, and their
+comments admit they mirror the runtime paths. Every new MMID path has to be
+added in two or three places. Replace them with one `mmid_plan(dst)` that
+returns the path enum plus `needs_sync`/`reorders` flags, and use it in both
+the dispatch and the graph-capture check.
+
+### 6. `ctx.mmid` and pool buffer lifetimes are fragile
+
+- `common.hpp:509` `ggml_sycl_mmid_schedule`
+- `ggml-sycl.cpp:5971` ids cache, `:6060` `wait_prev`, `:6269` `prev_event`
+- all `ggml_sycl_pool_alloc` uses in the fallback
+
+The schedule owns host vectors, a device tile schedule, a split id, and a
+`prev_event` that must be waited before the host refills the vectors. The pool
+returns buffers to a free list immediately, so any host write (memcpy) into a
+pool buffer has to be ordered by hand. This is exactly the class of bug that
+produced the grouped-path `DEVICE_LOST` (a local host vector freed while a
+`queue::memcpy` was still reading it). Encapsulate the schedule in a class
+with `prepare()`/`wait()` and add an `async_copy_to(pool_alloc &, host, event)`
+helper that waits or keeps the host buffer alive.
+
+### 7. Env knob proliferation
+
+- `ggml-sycl.cpp:440-492`: 35 runtime knobs, plus `MMID_DP4A`, `MMID_TIMING`,
+  `MMID_CHECK`, `INKLING2_CTRL_OUT`, `LLAMA_STREAM_*`
+
+Many are one-off experiments: `MMID_DP4A` (dead), `MMID_CHECK` (debug),
+`INKLING2_CTRL_OUT` (slower, off), `MMVQ_IQ_TILED_MAX_N` (tuning), `PROF`
+(temporary). The rest are real features. Group them in a `sycl_config` struct
+built once, keep the feature knobs, and drop the experiment knobs. This also
+removes the scattered `g_ggml_sycl_*` globals read from deep call sites.
+
+### 8. FA GQA conditions are duplicated
+
+- `fattn.cpp:136` `gqa_opt_applies`
+- `fattn-tile.hpp:1169` `use_gqa_opt`
+
+Two copies of nearly the same predicate, with different extra terms
+(`Q->ne[1] <= gqa_limit` vs the dispatcher's VEC/TILE choice). The per-head
+mask patch had to touch both. Put the predicate in one helper that takes the
+tensors and returns the config choice.
+
+## P2: larger, only if worth the churn
+
+### 9. Inkling 2 chain detection is duplicated across backends
+
+- `ggml/src/ggml-sycl/inkling2.cpp:314` `ggml_sycl_inkling2_match`
+- `ggml/src/ggml-cpu/inkling2.cpp:83` chain tables
+- `ggml/src/ggml-cuda/inkling2.cu:1300` match
+
+Each backend re-implements the pattern match for MIX, RELBIAS, CTRL_NORM,
+CTRL_TAIL, CTRL_OUT. The kernels must stay per backend, but the detection
+(which nodes, which shapes, which extra buffers) could live in one shared
+helper that returns a chain descriptor. This is a bigger change and only pays
+off if the chains keep growing.
+
+### 10. FA dispatch is a decision tree
+
+- `fattn.cpp:108-290`
+
+oneDNN, MKL, DPAS, VEC, TILE, each with its own shape/type/env conditions, and
+the order matters. It works and is tested, but a new kernel means editing the
+middle of a 184-line function. A small list of `{name, predicate, kernel}`
+evaluated in order would be easier to read. Lower priority than the MMID work.
+
+## Pre-existing, not fork spaghetti
+
+These are large upstream functions; do not refactor them as part of this
+branch unless upstreaming a change:
+
+- `ggml-sycl.cpp:7634` `do_ggml_backend_sycl_device_supports_op` (460 lines)
+- `ggml-sycl.cpp:6367` `ggml_sycl_compute_forward` (375 lines)
+- `mmvq.cpp:2583` `ggml_sycl_op_mul_mat_vec_q` (462 lines, per-type switch)
+
+The fork's additions to these should be small predicates, not more cases.
+
+## Leave alone
+
+- `src/llama-stream.cpp` is structured (small methods, a clear ring/ticket
+  split). The only fragile bit is `max_uses_per_layer = 8` at line 134: a
+  graph that revisits a layer more often silently falls back to the host
+  weight. Keep it, but document the fallback and log it.
+- The per-head FA patch is 6 lines and mirrors the CUDA kernels. No cleanup
+  needed.
+
+## Suggested order
+
+1. Remove the 2D dp4a MMID path and the temporary profiler. Low risk, ~200
+   lines gone, removes a known-wrong path.
+2. Collapse the three tiled-kernel type switches into one table.
+3. Add `mmid_plan()` and make `needs_sync`/`reorders_src0` consume it.
+4. Split `ggml_sycl_mul_mat_id` into helpers, with the MMID timing A/B and a
+   short correctness run after each step.
+5. Group the env knobs into a config struct and drop the dead ones.
+6. FA GQA helper; then the larger Inkling 2 chain detector only if the chains
+   keep growing.
+
+## Status after the first cleanup
+
+Done:
+
+1. The 2D MMID dp4a path is gone: `mul_mat_vec_q_2d_tiled`,
+   `launch_mul_mat_vec_q_2d_tiled`, `ggml_sycl_mul_mat_vec_q_2d_tiled_supported`,
+   `ggml_sycl_mul_mat_vec_q_2d_tiled_id`, the `GGML_SYCL_MMID_DP4A` env, and the
+   `src1_q8` staging in the host fallback. `mmvq.cpp` loses about 190 lines.
+2. The per-op profiler is behind `GGML_SYCL_PROF`, a CMake option that defaults
+   to OFF. The runtime env still enables it when compiled in.
+3. The three tiled-kernel type lists are one macro,
+   `GGML_SYCL_MMVQ_NCOLS_TYPES`, used by `ncols_supports_type`, `ncols_tiled`,
+   and `ncols_id`.
+
+Regression check: `llama-perplexity` 1.1094 +/- 0.03150, matching the pre-cleanup
+1.1094 +/- 0.03152. The France question prompt still returns the same 48-token
+text ending in "One word: Paris."
+
+Still open: items 4-10 above (MMID split, plan enum, pool lifetime helper, env
+config, FA GQA helper, Inkling 2 chain detector, FA dispatch table).

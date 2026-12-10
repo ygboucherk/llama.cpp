@@ -155,9 +155,9 @@ table has not been re-run or updated for these commits.
   33.7. Slower.
 - IQ2_XXS/XS/S on the tiled path, Q8_0 src1 on the tiled path: regressions.
 - 2D `mul_mat_vec_q_2d_tiled` staging fix: 12.34 -> 16.97 t/s at pp512, still
-  slower than the library path. The path is also numerically wrong (with F32
-  gate_up and with Q8_0 down), and is opt-in via `GGML_SYCL_MMID_DP4A=1`.
-  Recommendation: remove or rewrite it.
+  slower than the library path. The path was also numerically wrong (with F32
+  gate_up and with Q8_0 down) and was removed together with
+  `GGML_SYCL_MMID_DP4A`.
 - Row-tile fused kernel (one workgroup per row tile, full row in SLM, all
   columns): correct, but pp512 30.5 vs 31.3, pp1024 34.9 vs 37.7 for IQ1_S;
   pp128/256 all types 16.3/21.3 vs 17.7/24.9. The first version was 4x slower

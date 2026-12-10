@@ -71,8 +71,8 @@ per expert. Almost every expert is active. The existing per-expert loop then
 runs one small GEMM per expert (`N` about 64), which is a poor shape for the
 library GEMM, especially without XMX.
 
-Two opt-in dp4a paths were tried. Both are behind
-`GGML_SYCL_MMID_DP4A`, which defaults to 0.
+Two opt-in dp4a paths were tried behind `GGML_SYCL_MMID_DP4A`. The env and the
+2D path were removed; this section is historical.
 
 ### 1. Multi-column MMVQ, 8 routed rows per launch
 
@@ -105,10 +105,9 @@ the result directly to the routed dst rows through the row map. This removes
 the `dst_contiguous` scatter and the per-row activation re-read of the
 weight-only kernel.
 
-The path is still behind `GGML_SYCL_MMID_DP4A=1` and is not benchmarked yet.
-The `src1_contiguous` gather and q8_1 quantization still happen before the
-kernel, so the next step is to quantize directly from the original routed
-rows and drop that buffer.
+This path was removed. It was never benchmarked and was numerically wrong.
+The `src1_contiguous` gather and q8_1 quantization were part of the host
+fallback; the fallback now always uses the per-expert library GEMM.
 
 ### Measurements after the 2D kernel
 
@@ -125,7 +124,7 @@ tile at 8.
 The fastest hybrid found so far is:
 
 ```sh
-GGML_SYCL_MMID_DP4A=0 GGML_SYCL_ENABLE_MKL_FA=0 \
+GGML_SYCL_ENABLE_MKL_FA=0 \
   llama-bench -p 1024 -n 0 -t 10 -fa 1 -ngl 99 -ncmoe 99
 ```
 
@@ -142,15 +141,8 @@ use it on this machine without reducing memory first.
 
 ### Conclusion
 
-The dp4a paths are opt-in:
-
-```sh
-GGML_SYCL_MMID_DP4A=0   # default, library GEMM
-GGML_SYCL_MMID_DP4A=1   # experimental 2D tiled dp4a path
-```
-
-Do not enable them without benchmarking. The 8-column, weight-only tiled, and
-2D per-slab versions were all slower than the library GEMM on the ADL iGPU.
+The dp4a MMID paths were removed. The 8-column, weight-only tiled, and 2D
+per-slab versions were all slower than the library GEMM on the ADL iGPU.
 
 The 40 t/s target is not reached. The hybrid is now limited by the CPU MoE
 experts, while putting the experts on the GPU is slower because the iGPU has
@@ -158,12 +150,8 @@ no XMX and the library fallback dequantizes each expert to F32 before GEMM.
 
 ## Next steps
 
-- Remove the `src1_contiguous` F32 gather for the 2D path by quantizing each
-  routed row directly into q8_1.
 - Add a device-side expert schedule so the host does not launch one kernel per
-  expert.
-- Keep the library GEMM fallback for every type and shape the 2D kernel does
-  not cover.
+  expert. The 2D dp4a path that was meant to cover this was removed.
 
 ## Streaming the experts from disk
 

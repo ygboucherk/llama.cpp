@@ -117,24 +117,6 @@ bool ggml_sycl_mul_mat_vec_q_glu_plain(
     int                stride_col_dst,       // floats between output columns in dst
     dpct::queue_ptr    stream);
 
-bool ggml_sycl_mul_mat_vec_q_2d_tiled_supported(enum ggml_type src0_type, int ncols);
-
-// 2D tiled expert GEMM: 8 output rows x 8 routed rows per work-group, both weight
-// and activation blocks staged in local memory, output written through the row map.
-bool ggml_sycl_mul_mat_vec_q_2d_tiled_id(
-    enum ggml_type     src0_type,
-    const void *       vx,
-    const void *       vy,
-    const mmid_row_mapping * row_map,
-    char *             dst_original,
-    size_t             dst_nb1,
-    size_t             dst_nb2,
-    int                ncols,
-    int                nrows,
-    int                ncols_dst,
-    int                stride_col_y,
-    dpct::queue_ptr    stream);
-
 // Tiled dense variant: all K blocks of one weight row are copied to local memory
 // once and reused across the activation batch.
 bool ggml_sycl_mul_mat_vec_q_ncols_tiled(
