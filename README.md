@@ -4,23 +4,44 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), measured at build `0ef509447` with the 8-row llama-bench
-output cap, direct fill:
+`SYCL0_shared`), measured at build `93865cad3` with the per-head
+flash-attention patch and the 8-row llama-bench output cap, direct fill:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p <N> -n 0 -ngl 99 -r 3
+  -p <N> -n 0 -ngl 99 -r 3 -fa off,on
 ```
+
+Flash attention off (`-fa off`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 15.9 | 1330 MiB | 8723 MiB |
-| pp256 | 24.1 | 1376 MiB | 8769 MiB |
-| pp512 | 32.8 | 1568 MiB | 8961 MiB |
-| pp1024 | 38.0 | 2030 MiB | 9423 MiB |
-| pp2048 | 35.7 | 2602 MiB | 9995 MiB |
-| pp2048 -ub 2048 | 35.6 | 3594 MiB | 10987 MiB |
+| pp128 | 16.0 | 1333 MiB | 8726 MiB |
+| pp256 | 24.1 | 1382 MiB | 8775 MiB |
+| pp512 | 33.1 | 1568 MiB | 8961 MiB |
+| pp1024 | 38.2 | 2062 MiB | 9455 MiB |
+| pp2048 | 36.2 | 2598 MiB | 9991 MiB |
+| pp2048 -ub 2048 | 36.3 | 3586 MiB | 10979 MiB |
+
+Flash attention on (`-fa on`):
+
+| test | t/s | non-reclaimable | total memory |
+|---|---:|---:|---:|
+| pp128 | 15.5 | 1328 MiB | 8721 MiB |
+| pp256 | 23.2 | 1374 MiB | 8767 MiB |
+| pp512 | 29.7 | 1534 MiB | 8927 MiB |
+| pp1024 | 33.3 | 1925 MiB | 9318 MiB |
+| pp2048 | 29.1 | 2331 MiB | 9724 MiB |
+| pp2048 -ub 2048 | 30.5 | 3052 MiB | 10445 MiB |
+
+`-fa auto` is the default and now enables FA for this model. The model folds
+its relative-position bias into a per-head F16 mask, which the SYCL TILE and
+VEC kernels now support. FA drops the materialized score matrix, so it saves
+memory, but on this iGPU the single-sequence prefill is slower than the oneDNN
+GEMM attention: -3% at pp128, -4% at pp256, -11% at pp512, -13% at pp1024,
+-20% at pp2048 and -16% at pp2048 `-ub 2048`. Use `-fa off` for prefill speed
+and `-fa on` when memory is tight.
 
 Measured on a Debian 13 laptop with an Intel Core i5-1235U (Iris Xe, 80 EU) and
 8 GB of DDR4, with `platform_profile=performance` (`powerprofilesctl get` =
@@ -30,7 +51,8 @@ cap changes.
 
 The `pp2048 -ub 2048` row processes the prompt as one ubatch instead of two; it
 fits only with the output cap. On this build it is within noise of the default
-(two runs: 35.4 and 35.7 t/s), so the earlier +3% did not reproduce.
+with FA off (36.3 vs 36.2 t/s) and faster with FA on (30.5 vs 29.1 t/s), so the
+earlier +3% did not reproduce.
 
 The ring is 1221.70 MiB in every run; the total grows with the compute
 buffers. Non-reclaimable is the ring plus the pinned host and device compute and

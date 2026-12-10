@@ -437,3 +437,76 @@ are within noise of the default.
 
 README table updated to `0ef509447` with these numbers, and the streaming doc
 notes that the +3% does not reproduce.
+
+## Flash attention with the per-head relative-position mask
+
+The model folds its learned relative-position bias into a per-head F16 mask
+(`kq_b + kq_mask`), so the graph already creates a real FA op. The SYCL backend
+was the only blocker: `ggml_sycl_get_best_fattn_kernel` rejected any mask with
+`ne[2] != 1`, and the SYCL TILE/VEC kernels did not apply the per-head mask
+offset that the CUDA kernels use.
+
+Patch (3 files, 6 insertions, 5 deletions):
+
+- `fattn-tile.hpp`: `maskh += nb32*(head0 % ne32)`.
+- `fattn-vec.hpp`: `maskh += nb32*(head % ne32)`, with a null-mask guard.
+- `fattn.cpp`: allow `mask->ne[2] == Q->ne[2]`; gate the GQA fast paths on
+  `mask->ne[2] == 1`. oneDNN and DPAS already reject per-head masks; MKL
+  supports them but is excluded here by sinks.
+
+The oneDNN/DPAS guards mean per-head masks take TILE at prefill and VEC at
+decode. `-fa auto` now enables FA for this model (the probe passes).
+
+Correctness: `llama-perplexity`, 3x long prompt, `-c 512`:
+
+```text
+-fa off  PPL = 1.1094 +/- 0.03152
+-fa on   PPL = 1.1096 +/- 0.03176
+```
+
+Memory, SYCL0 compute buffer:
+
+| context | FA off | FA on | saved |
+|---|---:|---:|---:|
+| c512 | 184.75 MiB | 155.41 MiB | 29 MiB |
+| c1024 | 513.34 MiB | 396.34 MiB | 117 MiB |
+| c2048 | 877.24 MiB | 598.34 MiB | 279 MiB |
+| c2048 -ub 2048 | 1754.34 MiB | 1196.55 MiB | 558 MiB |
+| c4096 | 1601.34 MiB | 1150.34 MiB | 451 MiB |
+| c8192 | 2785.34 MiB | 1962.34 MiB | 823 MiB |
+
+Speed:
+
+```text
+prefill 964 tokens, -n 1:  -fa off 27.28 t/s   -fa on 22.25 t/s   (-18%, ~23% in ms/token)
+decode, 15 tokens:         -fa off 1095.7 ms/token   -fa on 1075.7 ms/token   (+2%)
+PPL pass (4 seq x 128):    -fa off 40.70 s   -fa on 37.93 s   (faster)
+```
+
+The single-sequence prefill is slower because TILE replaces the oneDNN GEMM
+attention; the multi-sequence PPL shape is slightly faster. The default
+`-fa auto` now selects FA, so the default prefill drops by about 20-25% while
+the compute buffer drops by 29 MiB to 823 MiB depending on context.
+
+### FA on/off, full table (93865cad3 + per-head FA patch)
+
+`llama-bench -n 0 -ngl 99 -r 3 -fa off,on`, quiet machine:
+
+| test | off t/s | on t/s | off non-recl | on non-recl |
+|---|---:|---:|---:|---:|
+| pp128 | 16.0 | 15.5 | 1333 MiB | 1328 MiB |
+| pp256 | 24.1 | 23.2 | 1382 MiB | 1374 MiB |
+| pp512 | 33.1 | 29.7 | 1568 MiB | 1534 MiB |
+| pp1024 | 38.2 | 33.3 | 2062 MiB | 1925 MiB |
+| pp2048 | 36.2 | 29.1 | 2598 MiB | 2331 MiB |
+| pp2048 -ub 2048 | 36.3 | 30.5 | 3586 MiB | 3052 MiB |
+
+The README now carries both tables. `-fa auto` enables FA for this model, so
+the default prefill is the FA-on column; `-fa off` restores the oneDNN GEMM
+attention.
+
+Question-prompt sanity check: `-p "What is the capital of France? Answer in
+one word." -n 48 --ignore-eos --temp 0 --jinja`, FA off vs on produced the
+identical 48-token text, ending in "One word: Paris." The 16-token prefix also
+matched across two runs per mode. PPL and the question prompt agree, so the
+per-head mask indexing is correct.
