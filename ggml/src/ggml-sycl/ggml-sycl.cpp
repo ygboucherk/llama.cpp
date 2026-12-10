@@ -122,7 +122,7 @@ int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
 int g_ggml_sycl_xmx_glu_max_cols = GGML_SYCL_XMX_GLU_MAX_COLS;
 int g_ggml_sycl_prioritize_dmmv = 0;
 int g_ggml_sycl_mmvq_iq_tiled = 1;
-int g_ggml_sycl_mmvq_iq_tiled_max_n = 16;
+int g_ggml_sycl_mmvq_iq_tiled_max_n = 32;
 int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
 int g_ggml_sycl_xmx_gather_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
 int g_ggml_sycl_mmid_sched = GGML_SYCL_MMID_SCHED_DEVICE;
@@ -460,7 +460,7 @@ static void ggml_check_sycl() try {
             std::clamp(ggml_sycl_get_env("GGML_SYCL_XMX_GLU_MAX_COLS", GGML_SYCL_XMX_GLU_MAX_COLS), 0, GGML_SYCL_XMX_GLU_MAX_COLS);
         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
         g_ggml_sycl_mmvq_iq_tiled = ggml_sycl_get_env("GGML_SYCL_MMVQ_IQ_TILED", 1);
-        g_ggml_sycl_mmvq_iq_tiled_max_n = ggml_sycl_get_env("GGML_SYCL_MMVQ_IQ_TILED_MAX_N", 16);
+        g_ggml_sycl_mmvq_iq_tiled_max_n = ggml_sycl_get_env("GGML_SYCL_MMVQ_IQ_TILED_MAX_N", 32);
         g_ggml_sycl_graph_eviction_timeout = ggml_sycl_get_env("GGML_SYCL_GRAPH_EVICTION_TIMEOUT", 10);
         g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
         g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE) & 3;
@@ -5223,7 +5223,7 @@ static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const gg
         return true;
     }
     // the tiled multi-column kernel reuses one weight row across the batch; it wins at
-    // small prefill batches and loses to the dequant GEMM above 16 columns
+    // small prefill batches and loses to the dequant GEMM above 32 columns
     if (g_ggml_sycl_mmvq_iq_tiled &&
         (src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_Q2_0) &&
         src1->ne[1] <= g_ggml_sycl_mmvq_iq_tiled_max_n) {
