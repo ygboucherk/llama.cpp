@@ -225,3 +225,41 @@ host. The helper's own `grouped_ok` check is the real gate.
 
 Next: split `mmid_run_host()` into prepare / run / finish, which is the part
 that still owns the schedule vectors, the pool buffers, and the `prev_event`.
+
+## Remaining after the MMID split
+
+| # | item | where | gravity | ease | perf impact of fixing | status |
+|---:|---|---|---|---|---|---|
+| 1 | `mmid_run_host` still mixes prepare / run / finish | `ggml-sycl.cpp:5979` | High | Medium | None | open; dispatcher is now small |
+| 2 | device-sched helper not gated by the plan and untested here | `ggml-sycl.cpp:5909` | Medium | Easy, but no XMX to test | None | open; code moved verbatim |
+| 3 | `ctx.mmid` state and pool buffer lifetimes | `common.hpp:509`, `mmid_run_host` | High | Medium | None to small positive | open; now isolated in one helper |
+| 4 | Env knob sprawl | `ggml-sycl.cpp:440-492` | Medium | Medium | None | open |
+| 5 | Inkling 2 chain detection x3 | `sycl/inkling2.cpp:311`, `cpu:83`, `cuda:1300` | Medium | Hard | None | open |
+| 6 | FA dispatch decision tree | `fattn.cpp:108-290` | Medium | Medium | None directly | open |
+| 7 | FA GQA condition dup | `fattn.cpp:136`, `fattn-tile.hpp:1169` | Low | Easy | None | open |
+| 8 | Stream ticket heuristic | `llama-stream.cpp:134` | Low-Med | Easy | Small positive for >8-use graphs | open |
+| 9 | CTRL_OUT dead path | `sycl/inkling2.cpp:222`, `:305` | Low | Easy | None | open |
+| 10 | Inkling 2 model graph size | `src/models/inkling2.cpp:323` | Medium | Medium | None | open |
+| 11 | Upstream giant switches | `ggml-sycl.cpp:7670`, `:6417`; `mmvq.cpp:2381` | Medium | Hard / out of scope | None | open |
+
+Done: item 2 from the first table (the mirrored graph-capture predicates are
+now `build_mmid_plan`), and the top-level part of item 1 (the dispatcher no
+longer contains the host body).
+
+### MMID host class, step 3
+
+`mmid_run_host` is now `mmid_host_run` with `prepare()`, `run_grouped()`,
+`run_per_expert()`, `check_grouped()`, and `finish()`. The per-call pool
+buffers (`src1_contiguous`, `dst_contiguous`, `dev_row_mapping`,
+`dev_skipped`) are class members, so they cannot be freed while a kernel still
+reads them. The schedule vectors stay in `ctx.mmid` because gate/up and down
+share them. The decode fallback is `mmid_run_host_decode`.
+
+Validation: PPL 1.1094 +/- 0.03149, France question unchanged, pp512 FA off
+33.03 +/- 0.26 t/s (the first run was 32.24, the second 33.03; the pre-split
+run was 33.20, so no meaningful change).
+
+Still related and open: the duplicated skipped-row zero kernel (host
+`k_zero_dst_rows` vs the device-sched inline kernel), a generic
+`copy_to_device(pool_alloc &, ...)` helper, and gating the device-sched attempt
+on the plan once the Q8_0/XMX case is testable.

@@ -5976,8 +5976,7 @@ static bool mmid_try_device_sched(ggml_backend_sycl_context & ctx, ggml_tensor *
     return true;
 }
 
-static void mmid_run_host(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const char * ids_host,
-                          bool ids_cached, bool mmid_timing, int64_t t_mm0, int64_t t_mm1) {
+static void mmid_run_host_decode(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const char * ids_host) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
@@ -5988,11 +5987,10 @@ static void mmid_run_host(ggml_backend_sycl_context & ctx, ggml_tensor * dst, co
 
     ggml_tensor src0_row = *src0;
     ggml_tensor src1_row = *src1;
-    ggml_tensor dst_row = *dst;
-
-    char *src0_original = (char *)src0->data;
-    char *src1_original = (char *)src1->data;
-    char *dst_original = (char *)dst->data;
+    ggml_tensor dst_row  = *dst;
+    char * src0_original = (char *) src0->data;
+    char * src1_original = (char *) src1->data;
+    char * dst_original  = (char *) dst->data;
 
     src0_row.ne[2] = 1;
     src0_row.ne[3] = 1;
@@ -6009,17 +6007,16 @@ static void mmid_run_host(ggml_backend_sycl_context & ctx, ggml_tensor * dst, co
     dst_row.ne[3] = 1;
     dst_row.nb[2] = nb1;
     dst_row.nb[3] = nb1;
-    if (ne12 == 1) {
-        for (int64_t iid1 = 0; iid1 < ids->ne[1]; iid1++) {
-            for (int64_t id = 0; id < n_ids; id++) {
-                const int32_t i02 = *(const int32_t *) (ids_host + iid1*ids->nb[1] + id*ids->nb[0]);
-                GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
 
-                const int64_t i11 = id % ne11;
-                const int64_t i12 = iid1;
+    for (int64_t iid1 = 0; iid1 < ids->ne[1]; iid1++) {
+        for (int64_t id = 0; id < n_ids; id++) {
+            const int32_t i02 = *(const int32_t *) (ids_host + iid1*ids->nb[1] + id*ids->nb[0]);
+            GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
 
-                const int64_t i1 = id;
-                const int64_t i2 = i12;
+            const int64_t i11 = id % ne11;
+            const int64_t i12 = iid1;
+            const int64_t i1  = id;
+            const int64_t i2  = i12;
 
             if (i02 == -1) { // skipped slot
                 SYCL_CHECK(CHECK_TRY_ERROR(
@@ -6029,223 +6026,319 @@ static void mmid_run_host(ggml_backend_sycl_context & ctx, ggml_tensor * dst, co
 
             src0_row.data = src0_original + i02*nb02;
             src1_row.data = src1_original + i11*nb11 + i12*nb12;
-            dst_row.data = dst_original + i1*nb1 + i2*nb2;
-
-            ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row);
-            }
-        }
-    } else {
-        const int64_t n_routed_rows = ids->ne[1] * n_ids;
-
-        ggml_sycl_pool_alloc<char> src1_contiguous(ctx.pool(), sizeof(float)*n_routed_rows*ne10);
-        ggml_sycl_pool_alloc<char>  dst_contiguous(ctx.pool(), sizeof(float)*n_routed_rows*ne0);
-
-        src1_row.data = src1_contiguous.get();
-        dst_row.data  =  dst_contiguous.get();
-
-        // how many "owned" routed rows to pass to each expert
-        std::vector<int64_t> & expert_row_counts = ctx.mmid.expert_row_counts;
-        // where each expert's slice starts and the previous ends (row indices, right-exclusive)
-        std::vector<int64_t> & expert_row_offsets = ctx.mmid.expert_row_offsets;
-        // the sources (slot/token pairs) of contiguous rows to guide k_copy_src1_to_contiguous
-        std::vector<mmid_row_mapping> & routed_row_src = ctx.mmid.routed_row_src;
-        // the slot/token pairs of the skipped slots, whose dst rows are zeroed
-        std::vector<mmid_row_mapping> & skipped_row_dst = ctx.mmid.skipped_row_dst;
-
-        // the previous MMID may still read the host schedule; wait once, before this call
-        // refills it, but not at the top, so the nodes in between keep the GPU fed
-        bool schedule_waited = false;
-        auto wait_schedule = [&]() {
-            if (!schedule_waited) {
-                ctx.mmid.wait_prev();
-                schedule_waited = true;
-            }
-        };
-
-        if (!ids_cached) {
-            wait_schedule();
-            mmid_counting_sort_rows(ids, ids_host, n_ids, n_as, n_routed_rows,
-                                    expert_row_counts, expert_row_offsets, routed_row_src, skipped_row_dst);
-        }
-
-        const int64_t n_valid_rows = (int64_t) routed_row_src.size();
-        const int64_t t_mm2 = mmid_timing ? ggml_time_us() : 0;
-
-        ggml_sycl_pool_alloc<mmid_row_mapping> dev_row_mapping(ctx.pool(), n_routed_rows);
-        SYCL_CHECK(CHECK_TRY_ERROR(
-                stream->memcpy(dev_row_mapping.get(), routed_row_src.data(), n_valid_rows*sizeof(mmid_row_mapping))));
-
-        const unsigned int max_work_group_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
-        assert(max_work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
-
-        if (!skipped_row_dst.empty()) {
-            ggml_sycl_pool_alloc<mmid_row_mapping> dev_skipped(ctx.pool(), skipped_row_dst.size());
-            SYCL_CHECK(CHECK_TRY_ERROR(
-                    stream->memcpy(dev_skipped.get(), skipped_row_dst.data(), skipped_row_dst.size()*sizeof(mmid_row_mapping))));
-
-            sycl::range<3> block_dims(1, 1, std::min((unsigned int)ne0, max_work_group_size));
-            sycl::range<3> grid_dims(1, 1, skipped_row_dst.size());
-            stream->submit([&](sycl::handler &cgh) {
-                mmid_row_mapping *__restrict dev_skipped_get = dev_skipped.get();
-
-                cgh.parallel_for(
-                    sycl::nd_range<3>(grid_dims * block_dims, block_dims),
-                    [=](sycl::nd_item<3> item_ct1) {
-                        k_zero_dst_rows(dst_original, dev_skipped_get, ne0, nb1, nb2, item_ct1);
-                    });
-            });
-        }
-
-        if (n_valid_rows > 0) {
-            sycl::range<3> block_dims(1, 1, std::min((unsigned int)ne10, max_work_group_size));
-            sycl::range<3> grid_dims(1, 1, n_valid_rows);
-            stream->submit([&](sycl::handler &cgh) {
-                char *__restrict src1_contiguous_get =
-                    src1_contiguous.get();
-                mmid_row_mapping *__restrict dev_row_mapping_get =
-                    dev_row_mapping.get();
-
-                cgh.parallel_for(
-                    sycl::nd_range<3>(grid_dims * block_dims, block_dims),
-                    [=](sycl::nd_item<3> item_ct1) {
-                        k_copy_src1_to_contiguous(
-                            src1_original, src1_contiguous_get,
-                            dev_row_mapping_get,
-                            ne11, ne10, nb11, nb12,
-                            item_ct1);
-                    });
-            });
-        }
-
-        bool grouped = false;
-        if (ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
-            dst->type == GGML_TYPE_F32 && nb11 == sizeof(float)*ne10 && nb1 == sizeof(float)*ne0) {
-            // the grouped call refills the host tile schedule the previous MMID may still be reading
-            wait_schedule();
-            // the grouped GEMM reads the reorder (SoA) layout faster, and the first decode step installs it
-            // anyway: install it here already, so prefill does not depend on whether a decode ran before
-            if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
-                ggml_sycl_xmx_gather_type_enabled(src0->type)) {
-                opt_for_reorder_id(&ctx, src0);
-            }
-            const bool src0_reordered =
-                src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-            grouped = ggml_sycl_grouped_dequant_gemm(src0->type, src0_reordered, src0_original, nb02,
-                                                     (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
-                                                     (float *) dst_contiguous.get(),
-                                                     expert_row_offsets.data(), n_as, ne01, ne10, n_routed_rows,
-                                                     ctx.mmid.tile_schedule, ctx.pool(), stream);
-        }
-
-        if (grouped && getenv("GGML_SYCL_MMID_CHECK") != nullptr) {
-            ggml_sycl_pool_alloc<char> dst_check(ctx.pool(), sizeof(float)*n_routed_rows*ne0);
-            char * dst_check_ptr = dst_check.get();
-            for (int64_t i02 = 0; i02 < n_as; i02++) {
-                const int64_t num_src1_rows = expert_row_counts[i02];
-                if (num_src1_rows == 0) {
-                    continue;
-                }
-                const int64_t expert_row_offset = expert_row_offsets[i02];
-                const size_t nb11_cont = sizeof(float)*ne10;
-                src0_row.data = src0_original + i02*nb02;
-                src1_row.data = src1_contiguous.get() + expert_row_offset*nb11_cont;
-                src1_row.ne[1] = num_src1_rows;
-                src1_row.nb[1] = nb11_cont;
-                src1_row.nb[2] = num_src1_rows*nb11_cont;
-                src1_row.nb[3] = num_src1_rows*nb11_cont;
-                dst_row.data = dst_check_ptr + expert_row_offset*nb1;
-                dst_row.ne[1] = num_src1_rows;
-                dst_row.nb[1] = nb1;
-                dst_row.nb[2] = num_src1_rows*nb1;
-                dst_row.nb[3] = num_src1_rows*nb1;
-                ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row);
-            }
-            SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
-            const float * a = (const float *) dst_contiguous.get();
-            const float * b = (const float *) dst_check_ptr;
-            const size_t n = (size_t) n_routed_rows * ne0;
-            size_t bad = 0, first = n;
-            float maxd = 0.0f;
-            for (size_t i = 0; i < n; ++i) {
-                const float d = fabsf(a[i] - b[i]);
-                if (d > 1e-4f) {
-                    bad++;
-                    if (first == n) {
-                        first = i;
-                    }
-                    maxd = std::max(maxd, d);
-                }
-            }
-            fprintf(stderr, "mmid check: n_as=%lld rows=%lld ne0=%lld bad=%zu first=%zu maxd=%g\n",
-                    (long long) n_as, (long long) n_routed_rows, (long long) ne0, bad, first, (double) maxd);
-            if (first < n) {
-                fprintf(stderr, "mmid check first: row=%zu col=%zu grouped=%g fallback=%g\n",
-                        first / (size_t) ne0, first % (size_t) ne0,
-                        (double) a[first], (double) b[first]);
-            }
-        }
-
-        for (int64_t i02 = 0; i02 < n_as && !grouped; i02++) {
-            const int64_t num_src1_rows = expert_row_counts[i02];
-
-            if (num_src1_rows == 0) {
-                continue;
-            }
-
-            const int64_t expert_row_offset = expert_row_offsets[i02];
-
-            src0_row.data = src0_original + i02*nb02;
-
-            GGML_ASSERT(nb1 == sizeof(float)*ne0);
-            const size_t nb11_cont = sizeof(float)*ne10;
-            src1_row.data = src1_contiguous.get() + expert_row_offset*nb11_cont;
-            src1_row.ne[1] = num_src1_rows;
-
-            src1_row.nb[1] = nb11_cont;
-            src1_row.nb[2] = num_src1_rows*nb11_cont;
-            src1_row.nb[3] = num_src1_rows*nb11_cont;
-
-            dst_row.data = dst_contiguous.get() + expert_row_offset*nb1;
-            dst_row.ne[1] = num_src1_rows;
-            dst_row.nb[1] = nb1;
-            dst_row.nb[2] = num_src1_rows*nb1;
-            dst_row.nb[3] = num_src1_rows*nb1;
+            dst_row.data  = dst_original + i1*nb1 + i2*nb2;
 
             ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row);
         }
-
-        if (mmid_timing) {
-            const int64_t t_mm3 = ggml_time_us();
-            g_mmid_timing.t_wait   += t_mm1 - t_mm0;
-            g_mmid_timing.t_sort   += t_mm2 - t_mm1;
-            g_mmid_timing.t_launch += t_mm3 - t_mm2;
-            g_mmid_timing.t_total  += t_mm3 - t_mm0;
-            g_mmid_timing.n_calls  += 1;
-        }
-        if (n_valid_rows > 0) {
-            sycl::range<3> block_dims(1, 1, std::min((unsigned int)ne0, max_work_group_size));
-            sycl::range<3> grid_dims(1, 1, n_valid_rows);
-            stream->submit([&](sycl::handler &cgh) {
-                const char *__restrict dst_contiguous_get =
-                    dst_contiguous.get();
-                const mmid_row_mapping *__restrict dev_row_mapping_get =
-                    dev_row_mapping.get();
-
-                cgh.parallel_for(
-                    sycl::nd_range<3>(grid_dims * block_dims, block_dims),
-                    [=](sycl::nd_item<3> item_ct1) {
-                        k_copy_dst_from_contiguous(dst_original,
-                                                   dst_contiguous_get,
-                                                   dev_row_mapping_get,
-                                                   ne0, nb1, nb2, item_ct1);
-                    });
-            });
-        }
-
-        // end of this MMID: the next fallback waits for this event instead of the whole queue
-        ctx.mmid.prev_event = stream->ext_oneapi_submit_barrier();
-        ctx.mmid.prev_valid = true;
     }
+}
+
+// Host MMID prefill: prepare owns the schedule and the per-call buffers, run
+// does the grouped or per-expert GEMM, finish copies the compact dst back and
+// publishes the event the next fallback waits on.
+class mmid_host_run {
+public:
+    mmid_host_run(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const char * ids_host,
+                  bool ids_cached, bool mmid_timing, int64_t t_mm0, int64_t t_mm1);
+    void run();
+
+private:
+    void prepare();
+    void run_grouped();
+    void run_per_expert();
+    void check_grouped();
+    void finish();
+    void wait_schedule();
+
+    ggml_backend_sycl_context & ctx;
+    ggml_tensor * dst;
+    const char * ids_host;
+    bool ids_cached;
+    bool mmid_timing;
+    int64_t t_mm0, t_mm1, t_mm2 = 0;
+
+    const ggml_tensor * src0;
+    const ggml_tensor * src1;
+    const ggml_tensor * ids;
+    queue_ptr stream;
+    int64_t n_as, n_ids;
+    int64_t ne0, ne01, ne10, ne11;
+    size_t nb1, nb2, nb02, nb11, nb12;
+
+    ggml_tensor src0_row, src1_row, dst_row;
+    char * src0_original, * src1_original, * dst_original;
+
+    int64_t n_routed_rows = 0;
+    int64_t n_valid_rows  = 0;
+    std::vector<int64_t> & expert_row_counts;
+    std::vector<int64_t> & expert_row_offsets;
+    std::vector<mmid_row_mapping> & routed_row_src;
+    std::vector<mmid_row_mapping> & skipped_row_dst;
+
+    ggml_sycl_pool_alloc<char> src1_contiguous;
+    ggml_sycl_pool_alloc<char> dst_contiguous;
+    ggml_sycl_pool_alloc<mmid_row_mapping> dev_row_mapping;
+    ggml_sycl_pool_alloc<mmid_row_mapping> dev_skipped;
+
+    bool grouped = false;
+    bool schedule_waited = false;
+    unsigned int max_work_group_size = 0;
+};
+
+mmid_host_run::mmid_host_run(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const char * ids_host,
+                             bool ids_cached, bool mmid_timing, int64_t t_mm0, int64_t t_mm1) :
+    ctx(ctx), dst(dst), ids_host(ids_host), ids_cached(ids_cached), mmid_timing(mmid_timing),
+    t_mm0(t_mm0), t_mm1(t_mm1),
+    src0(dst->src[0]), src1(dst->src[1]), ids(dst->src[2]), stream(ctx.stream()),
+    n_as(src0->ne[2]), n_ids(ids->ne[0]),
+    ne0(dst->ne[0]), ne01(src0->ne[1]), ne10(src1->ne[0]), ne11(src1->ne[1]),
+    nb1(dst->nb[1]), nb2(dst->nb[2]), nb02(src0->nb[2]), nb11(src1->nb[1]), nb12(src1->nb[2]),
+    expert_row_counts(ctx.mmid.expert_row_counts),
+    expert_row_offsets(ctx.mmid.expert_row_offsets),
+    routed_row_src(ctx.mmid.routed_row_src),
+    skipped_row_dst(ctx.mmid.skipped_row_dst) {
+    src0_row = *src0;
+    src1_row = *src1;
+    dst_row  = *dst;
+
+    src0_original = (char *) src0->data;
+    src1_original = (char *) src1->data;
+    dst_original  = (char *) dst->data;
+
+    src0_row.ne[2] = 1;
+    src0_row.ne[3] = 1;
+    src0_row.nb[3] = nb02;
+
+    src1_row.ne[1] = 1;
+    src1_row.ne[2] = 1;
+    src1_row.ne[3] = 1;
+    src1_row.nb[2] = nb11;
+    src1_row.nb[3] = nb11;
+
+    dst_row.ne[1] = 1;
+    dst_row.ne[2] = 1;
+    dst_row.ne[3] = 1;
+    dst_row.nb[2] = nb1;
+    dst_row.nb[3] = nb1;
+}
+
+void mmid_host_run::wait_schedule() {
+    if (!schedule_waited) {
+        ctx.mmid.wait_prev();
+        schedule_waited = true;
+    }
+}
+
+void mmid_host_run::prepare() {
+    n_routed_rows = ids->ne[1] * n_ids;
+
+    src1_contiguous.alloc(ctx.pool(), sizeof(float)*n_routed_rows*ne10);
+    dst_contiguous.alloc(ctx.pool(), sizeof(float)*n_routed_rows*ne0);
+    src1_row.data = src1_contiguous.get();
+    dst_row.data  = dst_contiguous.get();
+
+    if (!ids_cached) {
+        wait_schedule();
+        mmid_counting_sort_rows(ids, ids_host, n_ids, n_as, n_routed_rows,
+                                expert_row_counts, expert_row_offsets, routed_row_src, skipped_row_dst);
+    }
+
+    n_valid_rows = (int64_t) routed_row_src.size();
+    t_mm2 = mmid_timing ? ggml_time_us() : 0;
+
+    dev_row_mapping.alloc(ctx.pool(), n_routed_rows);
+    SYCL_CHECK(CHECK_TRY_ERROR(
+            stream->memcpy(dev_row_mapping.get(), routed_row_src.data(), n_valid_rows*sizeof(mmid_row_mapping))));
+
+    max_work_group_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
+    assert(max_work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+
+    if (!skipped_row_dst.empty()) {
+        dev_skipped.alloc(ctx.pool(), skipped_row_dst.size());
+        SYCL_CHECK(CHECK_TRY_ERROR(
+                stream->memcpy(dev_skipped.get(), skipped_row_dst.data(), skipped_row_dst.size()*sizeof(mmid_row_mapping))));
+
+        sycl::range<3> block_dims(1, 1, std::min((unsigned int) ne0, max_work_group_size));
+        sycl::range<3> grid_dims(1, 1, skipped_row_dst.size());
+        mmid_row_mapping * dev_skipped_ptr = dev_skipped.get();
+        char * dst_ptr = dst_original;
+        const int64_t ne0_l = ne0;
+        const size_t  nb1_l = nb1;
+        const size_t  nb2_l = nb2;
+        stream->submit([&](sycl::handler & cgh) {
+            cgh.parallel_for(
+                sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                [=](sycl::nd_item<3> item_ct1) {
+                    k_zero_dst_rows(dst_ptr, dev_skipped_ptr, ne0_l, nb1_l, nb2_l, item_ct1);
+                });
+        });
+    }
+
+    if (n_valid_rows > 0) {
+        sycl::range<3> block_dims(1, 1, std::min((unsigned int) ne10, max_work_group_size));
+        sycl::range<3> grid_dims(1, 1, n_valid_rows);
+        char * src1_contiguous_ptr = src1_contiguous.get();
+        mmid_row_mapping * dev_row_mapping_ptr = dev_row_mapping.get();
+        const char * src1_ptr = src1_original;
+        const int64_t ne11_l = ne11;
+        const int64_t ne10_l = ne10;
+        const size_t  nb11_l = nb11;
+        const size_t  nb12_l = nb12;
+        stream->submit([&](sycl::handler & cgh) {
+            cgh.parallel_for(
+                sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                [=](sycl::nd_item<3> item_ct1) {
+                    k_copy_src1_to_contiguous(src1_ptr, src1_contiguous_ptr, dev_row_mapping_ptr,
+                        ne11_l, ne10_l, nb11_l, nb12_l, item_ct1);
+                });
+        });
+    }
+}
+
+void mmid_host_run::run_grouped() {
+    if (!(ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
+          dst->type == GGML_TYPE_F32 && nb11 == sizeof(float)*ne10 && nb1 == sizeof(float)*ne0)) {
+        return;
+    }
+    // the grouped call refills the host tile schedule the previous MMID may still be reading
+    wait_schedule();
+    // the grouped GEMM reads the reorder (SoA) layout faster, and the first decode step installs it
+    // anyway: install it here already, so prefill does not depend on whether a decode ran before
+    if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+        ggml_sycl_xmx_gather_type_enabled(src0->type)) {
+        opt_for_reorder_id(&ctx, src0);
+    }
+    const bool src0_reordered =
+        src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+    grouped = ggml_sycl_grouped_dequant_gemm(src0->type, src0_reordered, src0_original, nb02,
+                                             (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
+                                             (float *) dst_contiguous.get(),
+                                             expert_row_offsets.data(), n_as, ne01, ne10, n_routed_rows,
+                                             ctx.mmid.tile_schedule, ctx.pool(), stream);
+}
+
+void mmid_host_run::check_grouped() {
+    ggml_sycl_pool_alloc<char> dst_check(ctx.pool(), sizeof(float)*n_routed_rows*ne0);
+    char * dst_check_ptr = dst_check.get();
+    for (int64_t i02 = 0; i02 < n_as; i02++) {
+        const int64_t num_src1_rows = expert_row_counts[i02];
+        if (num_src1_rows == 0) {
+            continue;
+        }
+        const int64_t expert_row_offset = expert_row_offsets[i02];
+        const size_t nb11_cont = sizeof(float)*ne10;
+        src0_row.data = src0_original + i02*nb02;
+        src1_row.data = src1_contiguous.get() + expert_row_offset*nb11_cont;
+        src1_row.ne[1] = num_src1_rows;
+        src1_row.nb[1] = nb11_cont;
+        src1_row.nb[2] = num_src1_rows*nb11_cont;
+        src1_row.nb[3] = num_src1_rows*nb11_cont;
+        dst_row.data = dst_check_ptr + expert_row_offset*nb1;
+        dst_row.ne[1] = num_src1_rows;
+        dst_row.nb[1] = nb1;
+        dst_row.nb[2] = num_src1_rows*nb1;
+        dst_row.nb[3] = num_src1_rows*nb1;
+        ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row);
+    }
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+    const float * a = (const float *) dst_contiguous.get();
+    const float * b = (const float *) dst_check_ptr;
+    const size_t n = (size_t) n_routed_rows * ne0;
+    size_t bad = 0, first = n;
+    float maxd = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        const float d = fabsf(a[i] - b[i]);
+        if (d > 1e-4f) {
+            bad++;
+            if (first == n) {
+                first = i;
+            }
+            maxd = std::max(maxd, d);
+        }
+    }
+    fprintf(stderr, "mmid check: n_as=%lld rows=%lld ne0=%lld bad=%zu first=%zu maxd=%g\n",
+            (long long) n_as, (long long) n_routed_rows, (long long) ne0, bad, first, (double) maxd);
+    if (first < n) {
+        fprintf(stderr, "mmid check first: row=%zu col=%zu grouped=%g fallback=%g\n",
+                first / (size_t) ne0, first % (size_t) ne0,
+                (double) a[first], (double) b[first]);
+    }
+}
+
+void mmid_host_run::run_per_expert() {
+    for (int64_t i02 = 0; i02 < n_as; i02++) {
+        const int64_t num_src1_rows = expert_row_counts[i02];
+
+        if (num_src1_rows == 0) {
+            continue;
+        }
+
+        const int64_t expert_row_offset = expert_row_offsets[i02];
+
+        src0_row.data = src0_original + i02*nb02;
+
+        GGML_ASSERT(nb1 == sizeof(float)*ne0);
+        const size_t nb11_cont = sizeof(float)*ne10;
+        src1_row.data = src1_contiguous.get() + expert_row_offset*nb11_cont;
+        src1_row.ne[1] = num_src1_rows;
+
+        src1_row.nb[1] = nb11_cont;
+        src1_row.nb[2] = num_src1_rows*nb11_cont;
+        src1_row.nb[3] = num_src1_rows*nb11_cont;
+
+        dst_row.data = dst_contiguous.get() + expert_row_offset*nb1;
+        dst_row.ne[1] = num_src1_rows;
+        dst_row.nb[1] = nb1;
+        dst_row.nb[2] = num_src1_rows*nb1;
+        dst_row.nb[3] = num_src1_rows*nb1;
+
+        ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row);
+    }
+}
+
+void mmid_host_run::finish() {
+    if (mmid_timing) {
+        const int64_t t_mm3 = ggml_time_us();
+        g_mmid_timing.t_wait   += t_mm1 - t_mm0;
+        g_mmid_timing.t_sort   += t_mm2 - t_mm1;
+        g_mmid_timing.t_launch += t_mm3 - t_mm2;
+        g_mmid_timing.t_total  += t_mm3 - t_mm0;
+        g_mmid_timing.n_calls  += 1;
+    }
+    if (n_valid_rows > 0) {
+        sycl::range<3> block_dims(1, 1, std::min((unsigned int) ne0, max_work_group_size));
+        sycl::range<3> grid_dims(1, 1, n_valid_rows);
+        const char * dst_contiguous_ptr = dst_contiguous.get();
+        const mmid_row_mapping * dev_row_mapping_ptr = dev_row_mapping.get();
+        char * dst_ptr = dst_original;
+        const int64_t ne0_l = ne0;
+        const size_t  nb1_l = nb1;
+        const size_t  nb2_l = nb2;
+        stream->submit([&](sycl::handler & cgh) {
+            cgh.parallel_for(
+                sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                [=](sycl::nd_item<3> item_ct1) {
+                    k_copy_dst_from_contiguous(dst_ptr, dst_contiguous_ptr, dev_row_mapping_ptr,
+                        ne0_l, nb1_l, nb2_l, item_ct1);
+                });
+        });
+    }
+
+    // end of this MMID: the next fallback waits for this event instead of the whole queue
+    ctx.mmid.prev_event = stream->ext_oneapi_submit_barrier();
+    ctx.mmid.prev_valid = true;
+}
+
+void mmid_host_run::run() {
+    prepare();
+    run_grouped();
+    if (grouped && getenv("GGML_SYCL_MMID_CHECK") != nullptr) {
+        check_grouped();
+    }
+    if (!grouped) {
+        run_per_expert();
+    }
+    finish();
 }
 
 static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
@@ -6319,7 +6412,12 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     const char * ids_host = ctx.mmid.ids_host.data();
     const int64_t t_mm1 = mmid_timing ? ggml_time_us() : 0;
 
-    mmid_run_host(ctx, dst, ids_host, ids_cached, mmid_timing, t_mm0, t_mm1);
+    if (ne12 == 1) {
+        mmid_run_host_decode(ctx, dst, ids_host);
+    } else {
+        mmid_host_run host(ctx, dst, ids_host, ids_cached, mmid_timing, t_mm0, t_mm1);
+        host.run();
+    }
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
