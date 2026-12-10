@@ -1545,18 +1545,23 @@ vec_dot_iq2_xxs_q8_1(const void *__restrict__ vbq,
 #if QK_K == 256
     const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vbq;
 
+    GGML_UNUSED(kmask_iq2xs);
     const int ib32 = iqs;
     const uint16_t * q2 = bq2->qs + 4*ib32;
     const uint8_t  * aux8 = (const uint8_t *)q2;
     const int8_t   * q8 = bq8_1[ib32].qs;
     uint32_t aux32 = q2[2] | (q2[3] << 16);
     int sumi = 0;
+#pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint8_t * grid = (const uint8_t *)(iq2xxs_grid + aux8[l]);
-        const uint8_t  signs = ksigns_iq2xs[aux32 & 127];
-        for (int j = 0; j < 8; ++j) {
-            sumi += q8[j] * grid[j] * (signs & kmask_iq2xs[j] ? -1 : 1);
-        }
+        const uint64_t grid = iq2xxs_grid[aux8[l]];
+        const uint32_t signs = ksigns_iq2xs[aux32 & 127];
+        const uint32_t s0 = iq_sign_mask(signs & 0x0f);
+        const uint32_t s1 = iq_sign_mask(signs >> 4);
+        const int gl = ((uint32_t) grid ^ s0) + (s0 & 0x01010101);
+        const int gh = ((uint32_t) (grid >> 32) ^ s1) + (s1 & 0x01010101);
+        sumi = dpct::dp4a(gl, *((const int *) q8 + 0), sumi);
+        sumi = dpct::dp4a(gh, *((const int *) q8 + 1), sumi);
         q8 += 8;
         aux32 >>= 7;
     }
