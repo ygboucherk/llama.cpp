@@ -533,6 +533,11 @@ struct llama_stream_cache::impl {
         if (use.last_use < 0 || use.layer[use.last_use] != il) {
             if (n_uses >= (int32_t) tickets.size()) {
                 // out of tickets: keep the host weight for the rest of this graph
+                if (!use.warned_no_ticket) {
+                    LLAMA_LOG_WARN("%s: stream tickets exhausted after %zu layer uses, keeping host weights for the rest of this graph\n",
+                            __func__, tickets.size());
+                    use.warned_no_ticket = true;
+                }
                 u = -1;
                 return nullptr;
             }

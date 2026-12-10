@@ -517,7 +517,7 @@ struct ggml_sycl_mmid_schedule {
     std::vector<int64_t> expert_row_counts;
     std::vector<int64_t> expert_row_offsets;
     std::vector<mmid_row_mapping> routed_row_src;  // rows to gather into src1_contiguous
-    std::vector<mmid_row_mapping> skipped_row_dst; // rows to zero in dst
+    bool has_skipped = false; // at least one routed slot is id == -1
     std::vector<ggml_sycl_grouped_gemm_tile> tile_schedule;
 
     int64_t n_as     = 0;

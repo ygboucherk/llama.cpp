@@ -280,3 +280,43 @@ and 33.20).
 
 Left: `skipped_row_dst` is only a boolean now and could be reduced to one, and
 the device-sched attempt still is not gated on the plan.
+
+## Remaining after the MMID class
+
+The MMID cluster is down to three minor leftovers:
+
+| # | item | where | gravity | ease | perf impact of fixing |
+|---:|---|---|---|---|---|
+| 1 | `skipped_row_dst` is only a boolean now | `common.hpp:520`, `mmid_host_run::prepare` | Low | Easy | None |
+| 2 | Device-sched attempt not gated on the plan | `ggml-sycl.cpp:5927` | Medium | Easy, but no XMX to test | None |
+| 3 | Decode helper repeats the row setup of the class constructor | `mmid_run_host_decode` | Low | Easy | None |
+
+Everything else:
+
+| # | item | where | gravity | ease | perf impact of fixing |
+|---:|---|---|---|---|---|
+| 4 | Env knob sprawl | `ggml-sycl.cpp:440-492` | Medium | Medium | None |
+| 5 | Inkling 2 chain detection x3 | `sycl/inkling2.cpp:311`, `cpu:83`, `cuda:1300` | Medium | Hard | None |
+| 6 | FA dispatch decision tree | `fattn.cpp:108-290` | Medium | Medium | None directly |
+| 7 | FA GQA condition dup | `fattn.cpp:136`, `fattn-tile.hpp:1169` | Low | Easy | None |
+| 8 | Stream ticket heuristic | `llama-stream.cpp:134` | Low-Med | Easy | Small positive for >8-use graphs |
+| 9 | CTRL_OUT dead path | `sycl/inkling2.cpp:222`, `:305` | Low | Easy | None |
+| 10 | Inkling 2 model graph size | `src/models/inkling2.cpp:323` | Medium | Medium | None |
+| 11 | Upstream giant switches | `ggml-sycl.cpp:7750`, `:6497`; `mmvq.cpp:2381` | Medium | Hard / out of scope | None |
+
+Done in this pass: MMID plan (item 2 of the first table), host class split
+(items 1 and 3), skipped-row zero dedup, and the host-to-device copy helper.
+
+### Easy cleanup pass
+
+- `skipped_row_dst` is now `bool has_skipped` in the schedule; the vector and
+  its mappings are gone.
+- `mmid_init_row_tensors()` is shared by the host class and the decode helper.
+- The stream ring logs once when a graph runs out of tickets instead of
+  silently keeping host weights.
+- `fattn_gqa_mask_ok()` is shared by the dispatcher and the tile launcher.
+- The disabled `CTRL_OUT` fusion and its env knob are removed.
+
+Validation: PPL 1.1097 +/- 0.03160 under load ~9, France question unchanged,
+graphs reused 47. The pp512 FA-off run was 32.03 t/s at load 6.5, so it is not
+comparable to the 33.0 runs at lower load.

@@ -182,54 +182,6 @@ static bool inkling2_match_relbias(const ggml_cgraph * cgraph, int i, ggml_sycl_
 }
 
 
-static bool inkling2_match_ctrl_out(const ggml_cgraph * cgraph, int i, ggml_sycl_inkling2_args & args) {
-    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB,
-                GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 7 }) ||
-            !ggml_check_edges(cgraph, i, { {2, 0, 0}, {3, 0, 2}, {4, 1, 3}, {5, 0, 1}, {6, 0, 5}, {7, 0, 4}, {7, 1, 6} })) {
-        return false;
-    }
-
-    const ggml_tensor * f = cgraph->nodes[i + 0]->src[0];
-    const ggml_tensor * h = cgraph->nodes[i + 0]->src[1];
-    const ggml_tensor * g = cgraph->nodes[i + 1]->src[0];
-    const ggml_tensor * x = cgraph->nodes[i + 3]->src[1];
-    const ggml_tensor * m = cgraph->nodes[i + 6]->src[1];
-    ggml_tensor       * dst = cgraph->nodes[i + 7];
-
-    if (ggml_get_unary_op(cgraph->nodes[i + 2]) != GGML_UNARY_OP_TANH ||
-        ggml_get_unary_op(cgraph->nodes[i + 5]) != GGML_UNARY_OP_TANH ||
-        cgraph->nodes[i + 1]->src[1] != h || cgraph->nodes[i + 4]->src[0] != x ||
-        !inkling2_outside(cgraph, i, 8, { h, f, g, x, m })) {
-        return false;
-    }
-
-    const int64_t n_h = h->ne[0];
-    const int64_t n   = dst->ne[0];
-
-    if (h->type != GGML_TYPE_F32 || !ggml_is_contiguous(h) || h->ne[1] != dst->ne[1] ||
-        !inkling2_is_f32_rows(f) || !inkling2_is_f32_rows(g) || f->ne[0] != n_h || g->ne[0] != n_h ||
-        f->ne[1] != n || g->ne[1] != n || f->ne[2] != 1 || g->ne[2] != 1 ||
-        !inkling2_is_f32_rows(x) || !inkling2_is_f32_rows(m) || !ggml_are_same_shape(x, dst) ||
-        !ggml_are_same_shape(m, dst) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
-        dst->ne[2] != 1 || dst->ne[3] != 1) {
-        return false;
-    }
-    if (inkling2_overlap(dst, h) || inkling2_overlap(dst, f) || inkling2_overlap(dst, g) ||
-        !inkling2_same_or_disjoint(dst, x) || !inkling2_same_or_disjoint(dst, m)) {
-        return false;
-    }
-
-    args.type    = GGML_SYCL_INKLING2_CTRL_OUT;
-    args.n_nodes = 8;
-    args.dst     = dst;
-    args.src[0]  = f;
-    args.src[1]  = g;
-    args.src[2]  = h;
-    args.src[3]  = x;
-    args.node[0] = m;
-    return true;
-}
-
 static bool inkling2_match_ctrl_norm(const ggml_cgraph * cgraph, int i, ggml_sycl_inkling2_args & args) {
     if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_RMS_NORM, GGML_OP_CONCAT }, { i + 2 }) ||
         !ggml_check_edges(cgraph, i, { {2, 0, 0}, {2, 1, 1} })) {
@@ -299,15 +251,6 @@ static bool inkling2_match_ctrl_tail(const ggml_cgraph * cgraph, int i, ggml_syc
     return true;
 }
 
-static bool inkling2_ctrl_out_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char * env = getenv("GGML_SYCL_INKLING2_CTRL_OUT");
-        enabled = env != NULL && atoi(env) != 0;
-    }
-    return enabled != 0;
-}
-
 bool ggml_sycl_inkling2_match(const ggml_cgraph * cgraph, int i, ggml_sycl_inkling2_args & args) {
     args = {};
 
@@ -318,8 +261,6 @@ bool ggml_sycl_inkling2_match(const ggml_cgraph * cgraph, int i, ggml_sycl_inkli
             return inkling2_match_relbias(cgraph, i, args);
         case GGML_OP_UNARY:
             return inkling2_match_ctrl_tail(cgraph, i, args);
-        case GGML_OP_MUL_MAT:
-            return inkling2_ctrl_out_enabled() && inkling2_match_ctrl_out(cgraph, i, args);
         default:
             return false;
     }
@@ -451,29 +392,6 @@ static void inkling2_relbias_kernel(sycl::queue * q, const float * tab_ptr, cons
 }
 
 
-static void inkling2_ctrl_out_kernel(sycl::queue * q, const float * f, const float * g, const float * h,
-                                     const float * x, const float * m, float * dst,
-                                     int n, int n_h, int n_tok,
-                                     int64_t f_s1, int64_t g_s1, int64_t x_s1, int64_t m_s1) {
-    q->parallel_for(sycl::range<2>(n, n_tok), [=](sycl::item<2> item) {
-        const int r = item[0];
-        const int t = item[1];
-
-        float df = 0.0f;
-        float dg = 0.0f;
-        for (int c = 0; c < n_h; ++c) {
-            const float hv = h[t*n_h + c];
-            df += f[r*f_s1 + c]*hv;
-            dg += g[r*g_s1 + c]*hv;
-        }
-        const float xv = x[t*x_s1 + r];
-        const float mv = m[t*m_s1 + r];
-        const float kept  = xv - sycl::tanh(df)*xv;
-        const float added = sycl::tanh(dg)*mv;
-        dst[t*n + r] = kept + added;
-    });
-}
-
 static void inkling2_ctrl_norm_kernel(sycl::queue * q, const float * a, const float * b, float * dst,
                                       int n, int n_tok, int64_t a_s1, int64_t b_s1, int64_t dst_s1,
                                       float eps_a, float eps_b) {
@@ -569,19 +487,6 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
                 case 4: inkling2_mix_kernel<8, 4>(q, pd, xd, qd, yd, n, n_states, p_s1, p_s2, x_s2, q_s1, eps, scale, n_tok); break;
                 default: GGML_ABORT("fatal error");
             }
-        } break;
-
-        case GGML_SYCL_INKLING2_CTRL_OUT: {
-            const ggml_tensor * f = args.src[0];
-            const ggml_tensor * g = args.src[1];
-            const ggml_tensor * h = args.src[2];
-            const ggml_tensor * x = args.src[3];
-            const ggml_tensor * m = args.node[0];
-
-            inkling2_ctrl_out_kernel(q, (const float *) f->data, (const float *) g->data, (const float *) h->data,
-                (const float *) x->data, (const float *) m->data, (float *) args.dst->data,
-                (int) args.dst->ne[0], (int) h->ne[0], (int) args.dst->ne[1],
-                f->nb[1]/sizeof(float), g->nb[1]/sizeof(float), x->nb[1]/sizeof(float), m->nb[1]/sizeof(float));
         } break;
 
         case GGML_SYCL_INKLING2_CTRL_NORM: {

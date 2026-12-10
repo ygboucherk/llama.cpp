@@ -23,10 +23,6 @@ Implemented:
 - `CTRL_NORM`: `RMS_NORM RMS_NORM CONCAT`
 - `CTRL_TAIL`: `TANH MUL SUB TANH MUL ADD`
 
-`CTRL_OUT` is ported but disabled by default. The naive per-element dot was
-slower than the existing GPU matmuls. It can be enabled with
-`GGML_SYCL_INKLING2_CTRL_OUT=1`.
-
 The MMID activation copy was also fixed: the contiguous buffer row stride is
 `sizeof(float)*ne10`, not the original tensor stride `nb11`. Without that fix,
 current-source SYCL aborted on `GGML_ASSERT(nb11 == sizeof(float)*ne10)`.

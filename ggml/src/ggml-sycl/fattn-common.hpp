@@ -16,6 +16,11 @@
 
 
 #define FATTN_KQ_STRIDE       256
+
+// common GQA fast-path condition: a broadcast mask, no ALiBi, whole KV tiles
+static inline bool fattn_gqa_mask_ok(const ggml_tensor * mask, float max_bias, int64_t n_kv) {
+    return mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+}
 #define HALF_MAX_HALF         sycl::half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
 #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)

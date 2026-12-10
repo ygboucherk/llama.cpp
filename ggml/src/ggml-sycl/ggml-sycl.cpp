@@ -5763,7 +5763,7 @@ static void mmid_counting_sort_rows(
         std::vector<int64_t> & expert_counts,
         std::vector<int64_t> & expert_row_offsets,
         std::vector<mmid_row_mapping> & routed_row_src,
-        std::vector<mmid_row_mapping> & skipped_row_dst) {
+        bool & has_skipped) {
 
     // frequencies: how many routed rows each expert "owns"
     expert_counts.assign(n_as, 0);
@@ -5786,7 +5786,7 @@ static void mmid_counting_sort_rows(
 
     std::vector<int64_t> expert_row_next = expert_row_offsets;
     routed_row_src.resize(n_routed_rows);
-    skipped_row_dst.clear();
+    has_skipped = false;
     for (int64_t iid1 = 0; iid1 < ids->ne[1]; iid1++) {
         for (int64_t id = 0; id < n_ids; id++) {
             const int32_t row_id_i = *(const int32_t *) (ids_host + iid1*ids->nb[1] + id*ids->nb[0]);
@@ -5794,7 +5794,7 @@ static void mmid_counting_sort_rows(
 
             // a skipped slot has no expert, its dst row is zeroed instead
             if (row_id_i == -1) {
-                skipped_row_dst.push_back({(int32_t) id, (int32_t) iid1});
+                has_skipped = true;
                 continue;
             }
 
@@ -5978,6 +5978,29 @@ static bool mmid_try_device_sched(ggml_backend_sycl_context & ctx, ggml_tensor *
     return true;
 }
 
+static void mmid_init_row_tensors(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
+                                  ggml_tensor & src0_row, ggml_tensor & src1_row, ggml_tensor & dst_row) {
+    src0_row = *src0;
+    src1_row = *src1;
+    dst_row  = *dst;
+
+    src0_row.ne[2] = 1;
+    src0_row.ne[3] = 1;
+    src0_row.nb[3] = src0->nb[2];
+
+    src1_row.ne[1] = 1;
+    src1_row.ne[2] = 1;
+    src1_row.ne[3] = 1;
+    src1_row.nb[2] = src1->nb[1];
+    src1_row.nb[3] = src1->nb[1];
+
+    dst_row.ne[1] = 1;
+    dst_row.ne[2] = 1;
+    dst_row.ne[3] = 1;
+    dst_row.nb[2] = dst->nb[1];
+    dst_row.nb[3] = dst->nb[1];
+}
+
 static void mmid_run_host_decode(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const char * ids_host) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -5987,28 +6010,11 @@ static void mmid_run_host_decode(ggml_backend_sycl_context & ctx, ggml_tensor * 
     const int64_t n_as  = ne02;
     const int64_t n_ids = ids->ne[0];
 
-    ggml_tensor src0_row = *src0;
-    ggml_tensor src1_row = *src1;
-    ggml_tensor dst_row  = *dst;
+    ggml_tensor src0_row, src1_row, dst_row;
+    mmid_init_row_tensors(src0, src1, dst, src0_row, src1_row, dst_row);
     char * src0_original = (char *) src0->data;
     char * src1_original = (char *) src1->data;
     char * dst_original  = (char *) dst->data;
-
-    src0_row.ne[2] = 1;
-    src0_row.ne[3] = 1;
-    src0_row.nb[3] = nb02;
-
-    src1_row.ne[1] = 1;
-    src1_row.ne[2] = 1;
-    src1_row.ne[3] = 1;
-    src1_row.nb[2] = nb11;
-    src1_row.nb[3] = nb11;
-
-    dst_row.ne[1] = 1;
-    dst_row.ne[2] = 1;
-    dst_row.ne[3] = 1;
-    dst_row.nb[2] = nb1;
-    dst_row.nb[3] = nb1;
 
     for (int64_t iid1 = 0; iid1 < ids->ne[1]; iid1++) {
         for (int64_t id = 0; id < n_ids; id++) {
@@ -6075,7 +6081,7 @@ private:
     std::vector<int64_t> & expert_row_counts;
     std::vector<int64_t> & expert_row_offsets;
     std::vector<mmid_row_mapping> & routed_row_src;
-    std::vector<mmid_row_mapping> & skipped_row_dst;
+    bool & has_skipped;
 
     ggml_sycl_pool_alloc<char> src1_contiguous;
     ggml_sycl_pool_alloc<char> dst_contiguous;
@@ -6097,30 +6103,12 @@ mmid_host_run::mmid_host_run(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
     expert_row_counts(ctx.mmid.expert_row_counts),
     expert_row_offsets(ctx.mmid.expert_row_offsets),
     routed_row_src(ctx.mmid.routed_row_src),
-    skipped_row_dst(ctx.mmid.skipped_row_dst) {
-    src0_row = *src0;
-    src1_row = *src1;
-    dst_row  = *dst;
+    has_skipped(ctx.mmid.has_skipped) {
+    mmid_init_row_tensors(src0, src1, dst, src0_row, src1_row, dst_row);
 
     src0_original = (char *) src0->data;
     src1_original = (char *) src1->data;
     dst_original  = (char *) dst->data;
-
-    src0_row.ne[2] = 1;
-    src0_row.ne[3] = 1;
-    src0_row.nb[3] = nb02;
-
-    src1_row.ne[1] = 1;
-    src1_row.ne[2] = 1;
-    src1_row.ne[3] = 1;
-    src1_row.nb[2] = nb11;
-    src1_row.nb[3] = nb11;
-
-    dst_row.ne[1] = 1;
-    dst_row.ne[2] = 1;
-    dst_row.ne[3] = 1;
-    dst_row.nb[2] = nb1;
-    dst_row.nb[3] = nb1;
 }
 
 void mmid_host_run::wait_schedule() {
@@ -6141,7 +6129,7 @@ void mmid_host_run::prepare() {
     if (!ids_cached) {
         wait_schedule();
         mmid_counting_sort_rows(ids, ids_host, n_ids, n_as, n_routed_rows,
-                                expert_row_counts, expert_row_offsets, routed_row_src, skipped_row_dst);
+                                expert_row_counts, expert_row_offsets, routed_row_src, has_skipped);
     }
 
     n_valid_rows = (int64_t) routed_row_src.size();
@@ -6152,7 +6140,7 @@ void mmid_host_run::prepare() {
     max_work_group_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
     assert(max_work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
 
-    if (!skipped_row_dst.empty()) {
+    if (has_skipped) {
         mmid_zero_skipped_rows(ctx, dst);
     }
 
