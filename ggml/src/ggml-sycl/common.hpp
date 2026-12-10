@@ -550,6 +550,69 @@ struct ggml_sycl_mmid_schedule {
     }
 };
 
+
+// Shared f16 copy of a graph activation. The dense projections of a layer read the
+// same tensor (q, rel and gate share inputs[0]), so converting it once and reusing
+// it across those matmuls saves the repeated f32 -> f16 passes. Cleared at the
+// start of each backend split; the buffers stay allocated for reuse.
+struct ggml_sycl_f16_cache {
+    static constexpr int N = 4;
+
+    struct entry {
+        const ggml_tensor * key   = nullptr;
+        sycl::half        * ptr   = nullptr;
+        size_t              cap   = 0; // in halves
+        uint64_t            stamp = 0;
+    };
+
+    entry    e[N];
+    uint64_t stamp = 0;
+
+    void clear() {
+        for (auto & x : e) {
+            x.key = nullptr;
+        }
+    }
+
+    sycl::half * get(const ggml_tensor * key, size_t n, sycl::queue & q, bool & hit) {
+        hit = false;
+        int best = 0;
+        for (int i = 0; i < N; ++i) {
+            if (e[i].key == key && e[i].cap >= n) {
+                e[i].stamp = ++stamp;
+                hit = true;
+                return e[i].ptr;
+            }
+            if (e[i].stamp < e[best].stamp) {
+                best = i;
+            }
+        }
+        if (e[best].ptr && e[best].cap < n) {
+            ggml_sycl_free_device(e[best].ptr, q);
+            e[best].ptr = nullptr;
+            e[best].cap = 0;
+        }
+        if (!e[best].ptr) {
+            e[best].ptr = (sycl::half *) ggml_sycl_malloc_device(n*sizeof(sycl::half), q);
+            e[best].cap = n;
+        }
+        e[best].key   = key;
+        e[best].stamp = ++stamp;
+        return e[best].ptr;
+    }
+
+    void free_all(sycl::queue & q) {
+        for (auto & x : e) {
+            if (x.ptr) {
+                ggml_sycl_free_device(x.ptr, q);
+                x.ptr = nullptr;
+            }
+            x.key = nullptr;
+            x.cap = 0;
+        }
+    }
+};
+
 struct ggml_backend_sycl_context {
     int device;
     std::string name;
@@ -561,6 +624,12 @@ struct ggml_backend_sycl_context {
         device(device),
         name(GGML_SYCL_NAME + std::to_string(device)) {
         opt_feature = ggml_sycl_info().devices[device].opt_feature;
+    }
+
+    ~ggml_backend_sycl_context() {
+        if (qptrs[device][0] != nullptr) {
+            f16_cache.free_all(*qptrs[device][0]);
+        }
     }
 
     queue_ptr stream(int device, int stream) {
@@ -630,6 +699,9 @@ struct ggml_backend_sycl_context {
 
     // MMID host schedule, see ggml_sycl_mmid_schedule
     ggml_sycl_mmid_schedule mmid;
+
+    // shared f16 copy of the current split's activation
+    ggml_sycl_f16_cache f16_cache;
 
     static std::unique_ptr<ggml_sycl_pool> new_pool_for_device(queue_ptr qptr, int device);
 

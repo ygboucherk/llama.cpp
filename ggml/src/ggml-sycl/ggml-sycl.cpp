@@ -3358,22 +3358,38 @@ inline void ggml_sycl_op_mul_mat_sycl(
     }
 
     // the f16 route converts src1 to f16 [TAG_GGML_PREC]
+    // NVFP4 asks for BF16 accumulation; f16 operands with the f32 accumulator are more precise,
+    // and the NVFP4 -> f16 conversion is exact, so take the f16 route for it too
     use_fp16 = use_fp16 && ggml_sycl_src1_f16_ok(dst);
+    const enum ggml_prec acc_prec = ggml_prec_get_acc(dst);
+    const bool acc_f16_ok = acc_prec == GGML_PREC_UNDEFINED ||
+                            (src0->type == GGML_TYPE_NVFP4 && acc_prec == GGML_PREC_BF16);
     if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && use_fp16 && ggml_is_contiguous(src0) &&
-        row_diff == src0->ne[1] && ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED) {
+        row_diff == src0->ne[1] && acc_f16_ok) {
         ggml_sycl_pool_alloc<sycl::half> src1_as_f16(ctx.pool());
+        sycl::half * src1_f16_ptr = nullptr;
         if (src1->type != GGML_TYPE_F16) {
-            scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
-                                                 " : converting src1 to fp16");
             const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src1->type, dst);
             GGML_ASSERT(to_fp16_sycl != nullptr);
             size_t ne = src1_ncols*ne10;
-            src1_as_f16.alloc(ne);
-            to_fp16_sycl(src1_ddf_i, src1_as_f16.get(), ne, stream);
+            // the dense projections of a layer share their activation: convert once per split
+            const bool cache_ok = dst->op == GGML_OP_MUL_MAT && src1->type == GGML_TYPE_F32;
+            bool cache_hit = false;
+            if (cache_ok) {
+                src1_f16_ptr = ctx.f16_cache.get(src1, ne, *stream, cache_hit);
+            } else {
+                src1_as_f16.alloc(ne);
+                src1_f16_ptr = src1_as_f16.get();
+            }
+            if (!cache_hit) {
+                scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
+                                                     " : converting src1 to fp16");
+                to_fp16_sycl(src1_ddf_i, src1_f16_ptr, ne, stream);
+            }
         }
         const sycl::half *src1_ptr = src1->type == GGML_TYPE_F16
                 ? (const sycl::half *)src1_ddf_i
-                : src1_as_f16.get();
+                : src1_f16_ptr;
 
         ggml_sycl_pool_alloc<sycl::half> src0_as_f16(ctx.pool());
         if (src0->type != GGML_TYPE_F16) {
@@ -7125,6 +7141,7 @@ static void sycl_prof_add(const ggml_tensor * node, double us) {
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     sycl_ctx->mmid.begin_split(cgraph->uid);
+    sycl_ctx->f16_cache.clear();
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         if (ggml_sycl_is_view_or_noop(node)) {
