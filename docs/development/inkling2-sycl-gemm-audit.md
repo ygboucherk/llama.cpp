@@ -1,10 +1,18 @@
-# Inkling 2 SYCL GEMM audit and state
+# Inkling 2 SYCL GEMM audit and state (historical)
+
+> Historical audit. This records the code and the measurements at the time it
+> was written, not the current state. The grouped MMID path was later reverted
+> (`0ef509447`), the 2D dp4a path was removed (`9ff3bd974`), and the per-head
+> flash-attention patch landed (`3f72fe2bb`). The current state is in the code
+> and `README.md`. The sections below are a chronological log; the later
+> sections supersede the top.
 
 This note records the state of the SYCL GEMM work on the Inkling 2 loop model,
 the measurements behind it, and the uncommitted grouped path. It is written for
 continuity across sessions; it is not user-facing documentation.
 
-Last update: 2026-12-10 08:55 CET, branch `boost-alderlake-5`.
+Last update: 2026-12-10 08:55 CET, branch `boost-alderlake-5` (start of this
+audit; see the later sections for the revert and the FA work).
 
 ## Repository state
 
@@ -409,7 +417,7 @@ but that is a separate change.
 Benchmarks still to redo on a quiet machine: pp128/256/512/1024 with the
 reverted default, and a tiled-off comparison, to update the README table.
 
-## Final table on the reverted build (0ef509447)
+## Historical table on the reverted build (0ef509447)
 
 Quiet machine, `platform_profile=performance`, `-p <N> -n 0 -ngl 99 -r 3`:
 
@@ -435,8 +443,8 @@ reading was machine noise (the first batch ran under `power-saver` at 10.33
 t/s at pp128). The `-ub 2048` row no longer shows the earlier +3%; both runs
 are within noise of the default.
 
-README table updated to `0ef509447` with these numbers, and the streaming doc
-notes that the +3% does not reproduce.
+At the time, the README table was updated to `0ef509447` with these numbers,
+and the streaming doc notes that the +3% does not reproduce.
 
 ## Flash attention with the per-head relative-position mask
 
@@ -488,7 +496,7 @@ attention; the multi-sequence PPL shape is slightly faster. The default
 `-fa auto` now selects FA, so the default prefill drops by about 20-25% while
 the compute buffer drops by 29 MiB to 823 MiB depending on context.
 
-### FA on/off, full table (93865cad3 + per-head FA patch)
+### Historical FA on/off table (93865cad3 + per-head FA patch)
 
 `llama-bench -n 0 -ngl 99 -r 3 -fa off,on`, quiet machine:
 

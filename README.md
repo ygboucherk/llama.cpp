@@ -35,6 +35,9 @@ Flash attention on (`-fa on`):
 | pp2048 | 29.1 | 2331 MiB | 9724 MiB |
 | pp2048 -ub 2048 | 30.5 | 3052 MiB | 10445 MiB |
 
+The MMID cleanups after this build are performance-neutral: pp512 FA off
+measured 33.0 t/s after them.
+
 `-fa auto` is the default and now enables FA for this model. The model folds
 its relative-position bias into a per-head F16 mask, which the SYCL TILE and
 VEC kernels now support. FA drops the materialized score matrix, so it saves

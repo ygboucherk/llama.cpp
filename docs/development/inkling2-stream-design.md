@@ -377,8 +377,8 @@ before the GEMM. That cost is already part of the accepted GPU compute
 constraint, but it must be measured per tensor class. If a dense raw matmul
 falls back to a slow path, that tensor is the first candidate for Q8_0.
 
-Q8_0 remains available as a reference mode, and as a per-bank option for a
-paged expert bank. F32 is not a streaming format under a 3 GiB cap.
+The Q8_0 and F32 bank modes were removed with the per-group cache; the ring
+stores raw bytes. F32 is not a streaming format under a 3 GiB cap.
 
 ### 4.6 Budget
 

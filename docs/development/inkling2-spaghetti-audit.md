@@ -1,4 +1,10 @@
-# Inkling 2 SYCL spaghetti audit
+# Inkling 2 SYCL spaghetti audit (historical)
+
+> Historical audit. This is a snapshot of the code at the start of the
+> despaghettify pass (`3f72fe2bb`). Several findings below are already fixed;
+> the status sections at the bottom record what changed. The code and the
+> current `README.md` are authoritative; the tables above them are the starting
+> point, not a to-do list.
 
 Scope: branch `despaghettify-alderlake-4` (3f72fe2bb) against the origin/master
 merge base e50c254a2. The branch is 107 commits and ~13k added lines, so this
@@ -320,3 +326,27 @@ Done in this pass: MMID plan (item 2 of the first table), host class split
 Validation: PPL 1.1097 +/- 0.03160 under load ~9, France question unchanged,
 graphs reused 47. The pp512 FA-off run was 32.03 t/s at load 6.5, so it is not
 comparable to the 33.0 runs at lower load.
+
+## Remaining after the easy pass
+
+| # | item | where | gravity | ease | perf impact of fixing |
+|---:|---|---|---|---|---|
+| 1 | Device-sched attempt not gated on the plan | `ggml-sycl.cpp:5927` | Medium | Easy, but no XMX to test | None |
+| 2 | Host class repeats `opt_for_reorder_id` | `ggml-sycl.cpp:6179` | Low | Easy | None |
+| 3 | Env knob sprawl | `ggml-sycl.cpp:440-492` | Medium | Medium | None |
+| 4 | Inkling 2 chain detection x3 | `sycl/inkling2.cpp:...`, `cpu:83`, `cuda:1300` | Medium | Hard | None |
+| 5 | FA dispatch decision tree | `fattn.cpp:108-290` | Medium | Medium | None directly |
+| 6 | Inkling 2 model graph size | `src/models/inkling2.cpp:323` | Medium | Medium | None |
+| 7 | Upstream giant switches | `ggml-sycl.cpp:7750`, `:6497`; `mmvq.cpp:2381` | Medium | Hard / out of scope | None |
+
+Watch items, not in the table:
+
+- `resolve_fused_ops` (`src/llama-context.cpp:683`) builds a full probe graph and
+  compares the fused node's backend with the layer's device. Clever, but hard to
+  change and only a startup cost.
+- `fused-gemm.cpp` is the XMX grouped GEMM, ~1530 lines. It is not exercised on
+  this host and should be left alone.
+
+Done across the MMID pass: plan, host class split, skipped-row zero dedup, copy
+helper, and the easy pass (has_skipped, row setup, stream warning, FA GQA
+helper, CTRL_OUT removal).

@@ -27,7 +27,7 @@ The MMID activation copy was also fixed: the contiguous buffer row stride is
 `sizeof(float)*ne10`, not the original tensor stride `nb11`. Without that fix,
 current-source SYCL aborted on `GGML_ASSERT(nb11 == sizeof(float)*ne10)`.
 
-Measured on `pp1024`, `-fa 1`, warmed page cache:
+Measured on `pp1024`, `-fa on`, warmed page cache:
 
 | configuration | t/s |
 |---|---:|
@@ -93,7 +93,7 @@ handles one output row and reads the activation rows for that row. With about
 2304 output rows per expert and 128 experts, that is roughly 295k work-groups
 per MMID. Activation reads and work-group scheduling dominate.
 
-### 3. 2D tiled kernel
+### 3. 2D tiled kernel (removed)
 
 `ggml_sycl_mul_mat_vec_q_2d_tiled_id()` stages 8 weight rows and 8 routed
 activation rows in local memory, computes an 8x8 tile with dp4a, and writes
@@ -105,10 +105,10 @@ This path was removed. It was never benchmarked and was numerically wrong.
 The `src1_contiguous` gather and q8_1 quantization were part of the host
 fallback; the fallback now always uses the per-expert library GEMM.
 
-### Measurements after the 2D kernel
+### Measurements after the 2D kernel (historical)
 
 At `pp1024`, `-ngl 8`, the library GEMM path reached 19.44 t/s and the 2D
-per-slab dp4a path reached 7.07 t/s. The 2D kernel is still not competitive.
+per-slab dp4a path reached 7.07 t/s. The 2D kernel was not competitive.
 The per-slab 16x8 tile cut the local footprint to about 3.4 KiB, but the
 activation rows are still re-read for every output-row tile and the work-group
 count remains high. A 16x16 column tile was also tried and hung the GPU queue
@@ -117,23 +117,26 @@ tile at 8.
 
 ### Best GPU configuration on ADL
 
-The fastest hybrid found so far is:
+The fastest hybrid found at the time of this note was:
 
 ```sh
 GGML_SYCL_ENABLE_MKL_FA=0 \
-  llama-bench -p 1024 -n 0 -t 10 -fa 1 -ngl 99 -ncmoe 99
+  llama-bench -p 1024 -n 0 -t 10 -fa on -ngl 99 -ncmoe 99
 ```
 
 Single runs reached 35.21 t/s. A two-repeat run gave 32.39 +/- 3.12 t/s, so
 the page-cache spread is large.
+
+These numbers predate the per-head FA work and the MMID cleanups; the README
+has the current FA off/on tables.
 
 Disabling MKL FA matters on this part. MKL FA is described as an XMX path and
 needs a host sync; on ADL it measured 30.36 t/s versus 35.21 t/s with it off.
 Disabling oneDNN FA as well was slower at 28.17 t/s. Enabling SYCL graphs was
 slower at 29.64 t/s. The internal threadpool build was slower at 29.87 t/s.
 
-`pp2048 -ub 2048` was attempted on the 7.5 GiB host and was OOM-killed. Do not
-use it on this machine without reducing memory first.
+Before the output reserve cap, `pp2048 -ub 2048` was OOM-killed on the 7.5 GiB
+host. With the cap it fits; see the README.
 
 ### Conclusion
 

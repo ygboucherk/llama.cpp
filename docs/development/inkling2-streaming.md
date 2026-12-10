@@ -229,6 +229,8 @@ pass is fill-bound. On build `0ef509447` the two are within noise (35.7 vs
 35.7 t/s), so the +3% does not reproduce. The short completion test still
 produced coherent text.
 
+These are pre-FA numbers; the README has the current FA off/on tables.
+
 ## Output reserve (`n_outputs_max`)
 
 `llama_context_params.n_outputs_max` is the maximum number of output rows a
