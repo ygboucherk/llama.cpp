@@ -5674,23 +5674,6 @@ __dpct_inline__ static void k_copy_dst_from_contiguous(
     }
 }
 
-__dpct_inline__ static void k_zero_dst_rows(
-    char *__restrict__ dst_original,
-    const mmid_row_mapping *__restrict__ row_mapping, int64_t ne0, size_t nb1,
-    size_t nb2, const sycl::nd_item<3> &item_ct1) {
-    int32_t i = item_ct1.get_group(2);
-
-    const int32_t i1 = row_mapping[i].i1;
-    const int32_t i2 = row_mapping[i].i2;
-
-    float * dst_row_original = (float *)(dst_original + i1*nb1 + i2*nb2);
-
-    for (int j = item_ct1.get_local_id(2); j < ne0;
-         j += item_ct1.get_local_range(2)) {
-        dst_row_original[j] = 0.0f;
-    }
-}
-
 // layout checks for the fused MMVQ path; the type check is ggml_sycl_mul_mat_vec_q_id_supports_type
 static bool ggml_sycl_mul_mat_id_mmvq_eligible(
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
@@ -5906,6 +5889,41 @@ struct ggml_sycl_mmid_timing {
 };
 static ggml_sycl_mmid_timing g_mmid_timing;
 
+// zero the dst rows of the slots the router dropped (id == -1), reading ids on device
+static void mmid_zero_skipped_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * ids = dst->src[2];
+    const int64_t n_ids = ids->ne[0];
+    const int64_t ne0   = dst->ne[0];
+    const size_t  nb1   = dst->nb[1];
+    const size_t  nb2   = dst->nb[2];
+    const char * ids_data = (const char *) ids->data;
+    const size_t ids_nb1  = ids->nb[1];
+    char * dst_data = (char *) dst->data;
+    const int nth = (int) std::min<int64_t>(ne0, 256);
+    queue_ptr stream = ctx.stream();
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(ids->ne[1], n_ids * nth), sycl::range<2>(1, nth)),
+        [=](sycl::nd_item<2> item) {
+            const int64_t iid1 = item.get_group(0);
+            const int64_t id   = item.get_group(1);
+            if (*(const int32_t *) (ids_data + iid1*ids_nb1 + id*sizeof(int32_t)) != -1) {
+                return;
+            }
+            float * row = (float *) (dst_data + id*nb1 + iid1*nb2);
+            for (int64_t j = item.get_local_id(1); j < ne0; j += nth) {
+                row[j] = 0.0f;
+            }
+        });
+}
+
+// host -> device copy of a vector that the caller keeps alive past the enqueue
+template <typename T>
+static void mmid_copy_to_device(ggml_backend_sycl_context & ctx, ggml_sycl_pool_alloc<T> & dst,
+                                const T * src, size_t n, queue_ptr stream) {
+    dst.alloc(ctx.pool(), n);
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dst.get(), src, n*sizeof(T))));
+}
+
 static bool mmid_try_device_sched(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -5956,23 +5974,7 @@ static bool mmid_try_device_sched(ggml_backend_sycl_context & ctx, ggml_tensor *
         return false;
     }
     // the device schedule drops skipped slots (id == -1), so their dst rows are zeroed here
-    const char * ids_data = (const char *) ids->data;
-    const size_t ids_nb1  = ids->nb[1];
-    char *       dst_data = (char *) dst->data;
-    const int    nth      = (int) std::min<int64_t>(ne0, 256);
-    stream->parallel_for(
-        sycl::nd_range<2>(sycl::range<2>(ids->ne[1], n_ids * nth), sycl::range<2>(1, nth)),
-        [=](sycl::nd_item<2> item) {
-            const int64_t iid1 = item.get_group(0);
-            const int64_t id   = item.get_group(1);
-            if (*(const int32_t *) (ids_data + iid1*ids_nb1 + id*sizeof(int32_t)) != -1) {
-                return;
-            }
-            float * row = (float *) (dst_data + id*nb1 + iid1*nb2);
-            for (int64_t j = item.get_local_id(1); j < ne0; j += nth) {
-                row[j] = 0.0f;
-            }
-        });
+    mmid_zero_skipped_rows(ctx, dst);
     return true;
 }
 
@@ -6078,7 +6080,6 @@ private:
     ggml_sycl_pool_alloc<char> src1_contiguous;
     ggml_sycl_pool_alloc<char> dst_contiguous;
     ggml_sycl_pool_alloc<mmid_row_mapping> dev_row_mapping;
-    ggml_sycl_pool_alloc<mmid_row_mapping> dev_skipped;
 
     bool grouped = false;
     bool schedule_waited = false;
@@ -6146,32 +6147,13 @@ void mmid_host_run::prepare() {
     n_valid_rows = (int64_t) routed_row_src.size();
     t_mm2 = mmid_timing ? ggml_time_us() : 0;
 
-    dev_row_mapping.alloc(ctx.pool(), n_routed_rows);
-    SYCL_CHECK(CHECK_TRY_ERROR(
-            stream->memcpy(dev_row_mapping.get(), routed_row_src.data(), n_valid_rows*sizeof(mmid_row_mapping))));
+    mmid_copy_to_device(ctx, dev_row_mapping, routed_row_src.data(), (size_t) n_valid_rows, stream);
 
     max_work_group_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
     assert(max_work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
 
     if (!skipped_row_dst.empty()) {
-        dev_skipped.alloc(ctx.pool(), skipped_row_dst.size());
-        SYCL_CHECK(CHECK_TRY_ERROR(
-                stream->memcpy(dev_skipped.get(), skipped_row_dst.data(), skipped_row_dst.size()*sizeof(mmid_row_mapping))));
-
-        sycl::range<3> block_dims(1, 1, std::min((unsigned int) ne0, max_work_group_size));
-        sycl::range<3> grid_dims(1, 1, skipped_row_dst.size());
-        mmid_row_mapping * dev_skipped_ptr = dev_skipped.get();
-        char * dst_ptr = dst_original;
-        const int64_t ne0_l = ne0;
-        const size_t  nb1_l = nb1;
-        const size_t  nb2_l = nb2;
-        stream->submit([&](sycl::handler & cgh) {
-            cgh.parallel_for(
-                sycl::nd_range<3>(grid_dims * block_dims, block_dims),
-                [=](sycl::nd_item<3> item_ct1) {
-                    k_zero_dst_rows(dst_ptr, dev_skipped_ptr, ne0_l, nb1_l, nb2_l, item_ct1);
-                });
-        });
+        mmid_zero_skipped_rows(ctx, dst);
     }
 
     if (n_valid_rows > 0) {

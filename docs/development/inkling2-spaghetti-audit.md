@@ -263,3 +263,20 @@ Still related and open: the duplicated skipped-row zero kernel (host
 `k_zero_dst_rows` vs the device-sched inline kernel), a generic
 `copy_to_device(pool_alloc &, ...)` helper, and gating the device-sched attempt
 on the plan once the Q8_0/XMX case is testable.
+
+### MMID skipped-row zero and copy helper
+
+`mmid_zero_skipped_rows()` is now the only zero-skip kernel: it reads ids on
+the device and is used by both the device-scheduled path and the host
+`prepare()`. `k_zero_dst_rows` and the `dev_skipped` buffer are gone. The host
+still checks `skipped_row_dst.empty()` to skip the launch in the common case.
+
+`mmid_copy_to_device()` wraps the `pool_alloc` + `memcpy` pair for
+`dev_row_mapping`, so the host-vector lifetime rule is one function.
+
+Validation: PPL 1.1093 +/- 0.03149, France question unchanged, pp512 FA off
+33.00 +/- 0.29 t/s (the 32.60 run was noise; the pre-change runs were 33.03
+and 33.20).
+
+Left: `skipped_row_dst` is only a boolean now and could be reduced to one, and
+the device-sched attempt still is not gated on the plan.
