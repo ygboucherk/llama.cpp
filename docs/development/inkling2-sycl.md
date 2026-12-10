@@ -1,14 +1,13 @@
-# Inkling 2 on the SYCL backend
+# Inkling 2 on the SYCL backend (historical)
 
 This note records the SYCL work for Inkling 2 on the Alder Lake GT2 iGPU
 (Iris Xe, 80 EU). It covers the fused glue kernels, why an F16 build is not
 faster on this part, and the failed expert MMID experiments.
 
-Historical note: this documents the earlier per-group MoE cache. That cache is
-no longer constructed. The current path is the unified whole-layer ring in
-[inkling2-streaming.md](inkling2-streaming.md), and the controls below
-(`--moe-cache-mib`, `LLAMA_MOE_CACHE_*`) are removed. SYCL is the preferred
-backend for the ring.
+> Historical note. This records the earlier per-group MoE cache and the
+> pre-FA/pre-ring measurements. That cache and its controls
+> (`--moe-cache-mib`, `LLAMA_MOE_CACHE_*`) were removed; the current path is
+> the unified whole-layer ring in `inkling2-streaming.md`.
 
 ## Fused Inkling 2 chains
 

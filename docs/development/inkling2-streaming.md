@@ -108,6 +108,8 @@ forced a CPU segment and a copy of the gate/up tensors per layer.
 
 The ring is used when `n_tokens > 1`. Decode reads the host weights. The ring
 is filled by the layer's first streamed op and prefetched `depth` layers ahead.
+A graph may use at most 8 streamed uses per layer; beyond that the cache keeps
+the host weights and logs a warning once per graph.
 
 The bank is a CPU-writable buffer:
 
@@ -126,7 +128,8 @@ LLAMA_STREAM_CACHE_DEPTH=<n> layers prefetched ahead, default 2
 LLAMA_STREAM_FILL_THREADS=<n> split one layer fill across n threads, default 2
 LLAMA_STREAM_O_DIRECT=0      fill from the mmap instead of a direct file read
 LLAMA_PINNED_BUDGET_MIB=<n>  total pinned budget, caps the ring
-GGML_SYCL_MMVQ_IQ_TILED=1    tiled IQ1_S/Q2_0 dense prefill, 9-64 columns
+GGML_SYCL_MMVQ_IQ_TILED=1    tiled IQ1_S/Q2_0 dense prefill
+GGML_SYCL_MMVQ_IQ_TILED_MAX_N=16  tiled path only up to this many columns
 GGML_SYCL_XMX_GATHER_TYPES=<mask>  Q2_0/NVFP4 grouped GEMM opt-in (bits 15/16, default off)
 GGML_SYCL_MMID_CHECK=1       compare grouped and per-expert MMID outputs
 -fa on                       force flash attention (row lists are gathered)
@@ -289,8 +292,8 @@ multi-output step, at about 6 MiB per matrix.
 
 The gate/up and down expert matmuls of one layer use the same router ids, so the
 SYCL backend reads the ids back and counts the routed rows once per layer use,
-not twice. The schedule (ids copy, expert counts and offsets, routed and skipped
-rows, grouped tile schedule) lives in `ggml_sycl_mmid_schedule`.
+not twice. The schedule (ids copy, expert counts and offsets, routed rows and a
+skipped flag, grouped tile schedule) lives in `ggml_sycl_mmid_schedule`.
 
 The schedule is valid only for the split it was built in: a later split can
 reuse the same tensor address, so `matches()` requires the same split uid, ids

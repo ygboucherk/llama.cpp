@@ -131,7 +131,7 @@ Notes:
 >
 > ![Inkling 2 Mini, upstream vs fork, RTX 5060 Ti](media/inkling2-speed-5060ti.png)
 >
-> RTX 5060 Ti 16 GB, Inkling-2-Mini-UD-IQ1_S, `llama-bench -fa 1 -ngl 99`, f16 KV, tokens/s:
+> RTX 5060 Ti 16 GB, Inkling-2-Mini-UD-IQ1_S, `llama-bench -fa on -ngl 99`, f16 KV, tokens/s:
 >
 > | context depth | prefill (pp512) upstream | prefill fork | decode (tg128) upstream | decode fork |
 > |---:|---:|---:|---:|---:|
@@ -145,7 +145,7 @@ Notes:
 >
 > ![Inkling 2 Mini, upstream vs fork, Tesla V100](media/inkling2-speed-v100.png)
 >
-> Tesla V100 32 GB, Inkling-2-Mini-UD-Q4_K_XL, `llama-bench -fa 1 -ngl 99`, f16 KV, tokens/s:
+> Tesla V100 32 GB, Inkling-2-Mini-UD-Q4_K_XL, `llama-bench -fa on -ngl 99`, f16 KV, tokens/s:
 >
 > | context depth | prefill (pp512) upstream | prefill fork | decode (tg128) upstream | decode fork |
 > |---:|---:|---:|---:|---:|

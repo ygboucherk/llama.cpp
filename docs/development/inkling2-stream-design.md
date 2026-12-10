@@ -1,5 +1,10 @@
 # Inkling 2 host-weight streaming: generalized design
 
+> Design document. The status below is current; the later sections are the
+> design-time plan. They may describe formats (Q8_0/F32 banks) and controls
+> (`--moe-cache-mib`, `LLAMA_MOE_CACHE_*`) that were removed with the legacy
+> per-group cache. The current ring is in `inkling2-streaming.md`.
+
 Status: the unified whole-layer ring landed in `src/llama-stream.cpp`. The dense
 and expert tensors share one ring, and the legacy per-group expert cache was
 removed.
@@ -567,10 +572,9 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p 64 -n 0 -ngl 99 -ncmoe 99 --moe-cache-mib 1024 -r 1
 ```
 
-The all-weights raw command is the same once the generalized registry exists:
-the bank holds the whole layer instead of the expert subset, and `--moe-cache-mib`
-is replaced by the budget-derived size. Until then, the expert raw path is the
-closest measurement.
+The generalized registry now exists: the bank holds the whole layer and the
+size comes from `LLAMA_STREAM_CACHE_MIB` / `LLAMA_PINNED_BUDGET_MIB`. The
+commands above are the historical expert-cache measurements.
 
 Decode, for the demand path:
 
@@ -605,7 +609,7 @@ Decision rules:
   the read rate;
 - if `gpu > read`, `D = 2` is enough;
 - if the bank does not fit, reduce the streamed set first, then D;
-- Q8_0 is measured only as a reference; it is not a fallback under the cap.
+- The ring stores raw bytes; the Q8_0 and F32 bank modes were removed with the per-group cache.
 
 ## 8. Phasing
 
@@ -619,7 +623,7 @@ Phase 0: instrumentation and budget audit. No behavior change.
 Phase 1: ring refactor, experts only.
 
 - replace `pf_thread` with the `D + 1` ring;
-- raw is the primary format, D = 2 and 3; Q8_0 stays as a reference;
+- raw is the only bank format, D = 2 and 3;
 - keep the existing graph path;
 - accept: same PPL, raw D = 2 improves prefill, no OOM.
 
@@ -652,7 +656,7 @@ Phase 4: hard budget.
 - Hadamard and LoRA: the substitution must keep the original-to-bank mapping.
 - Raw dense prefill: a backend that dequantizes raw blocks to F32 before the
   GEMM will make raw dense weights slower than expected. Measure each tensor
-  class; keep Q8_0 as a per-bank reference if a dense raw path is too slow.
+  class; the Q8_0 bank mode was removed, so there is no per-bank fallback.
 - Source assignment: `--stream-weights` keeps the source on the host and the
   bank on the device; `-ot` is the per-tensor override.
 - Copy queue: SYCL shared USM is the only true zero-copy path today. Vulkan
