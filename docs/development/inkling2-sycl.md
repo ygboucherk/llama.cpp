@@ -19,6 +19,7 @@ Implemented:
 
 - `MIX`: `RMS_NORM CONCAT TRANSPOSE CONT REPEAT MUL_MAT SOFT_MAX MUL_MAT`
 - `RELBIAS`: `MUL_MAT [SUB] PERMUTE CONT GET_ROWS RESHAPE PERMUTE CONT [ADD] [CPY]`; the padded bias table is projected and gathered in the kernel, only the gathered bias is written
+- `CONV`: `CONCAT [VIEW] CPY SSM_CONV RESHAPE ADD SCALE [ADD]`; the history concat is elided, the residual and scale run in the conv, and the conv state is written directly
 - `CTRL_NORM`: `RMS_NORM RMS_NORM CONCAT`
 - `CTRL_TAIL`: `TANH MUL SUB TANH MUL ADD`
 
