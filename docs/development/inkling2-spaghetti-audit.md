@@ -180,3 +180,34 @@ text ending in "One word: Paris."
 
 Still open: items 4-10 above (MMID split, plan enum, pool lifetime helper, env
 config, FA GQA helper, Inkling 2 chain detector, FA dispatch table).
+
+## Remaining items
+
+| # | item | where | description | gravity | ease | perf impact of fixing |
+|---:|---|---|---|---|---|---|
+| 1 | MMID multi-path function | `ggml-sycl.cpp:5858` | One ~400-line function: decode fused, XMX schedule, Q8_0 conversion, ids cache, host sort, skipped rows, grouped, per-expert, timing, copy-back | High | Hard | None; enables per-path tuning |
+| 2 | Mirrored MMID predicates | `ggml-sycl.cpp:7216`, `:7234` | `needs_sync` and `reorders_src0` duplicate the runtime dispatch for graph capture | High | Medium | None; removes a drift class |
+| 3 | MMID state and pool lifetime | `common.hpp:509`, fallback pool allocs | host vectors, `prev_event`, and the pool free list; host memcpy ordering is manual (the grouped `DEVICE_LOST`) | High | Medium | None to small positive (fewer accidental syncs) |
+| 4 | Env knob sprawl | `ggml-sycl.cpp:440-492` | 35 runtime knobs plus `g_ggml_sycl_*` globals; several are experiments | Medium | Medium | None; at most faster startup |
+| 5 | Inkling 2 chain detection x3 | `sycl/inkling2.cpp:311`, `cpu:83`, `cuda:1300` | the same MIX/RELBIAS/CTRL match is reimplemented per backend | Medium | Hard | None; code size and maintenance |
+| 6 | FA dispatch decision tree | `fattn.cpp:108-290` | 184-line ordered tree: oneDNN/MKL/DPAS/VEC/TILE with shape/type/env conditions | Medium | Medium | None directly; could pick better kernels |
+| 7 | FA GQA condition dup | `fattn.cpp:136`, `fattn-tile.hpp:1169` | `gqa_opt_applies` vs `use_gqa_opt`, slightly different terms | Low | Easy | None |
+| 8 | Stream ticket heuristic | `llama-stream.cpp:134` | `max_uses_per_layer = 8`; a graph that needs more silently falls back to the host weight | Low-Med | Easy | Small positive for >8-use graphs |
+| 9 | CTRL_OUT dead path | `sycl/inkling2.cpp:222`, `:305` | port disabled by default, measured slower | Low | Easy | None |
+| 10 | Inkling 2 model graph size | `src/models/inkling2.cpp:323` | 161-line `mix` plus inline attention/FFN in `build_arch_graph` | Medium | Medium | None |
+| 11 | Upstream giant switches | `ggml-sycl.cpp:7606`, `:6333`; `mmvq.cpp:2381` | `supports_op` 460 lines, `compute_forward` 375, per-type MMVQ switch 462; pre-existing | Medium | Hard / out of scope | None |
+
+Most of the remaining work is maintainability, not speed. The performance wins
+left are architectural (the F16 dequant stream, attention, the loop expansion),
+not cleanups.
+
+### MMID plan, step 1
+
+`build_mmid_plan()` now holds the route and the two graph-capture flags.
+`ggml_sycl_mul_mat_id_needs_sync()` and `mul_mat_id_reorders_src0()` are
+one-line wrappers over it, so the mirrored predicates in item 2 are gone.
+The dispatcher still uses the same predicates directly; switching it to the
+plan is the next step, before splitting the host path.
+
+Regression check: PPL 1.1095 +/- 0.03156 (was 1.1094 +/- 0.03150), France
+question unchanged, graphs reused 47.

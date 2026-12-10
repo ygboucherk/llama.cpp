@@ -5837,6 +5837,57 @@ static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) 
            src1->nb[1] == sizeof(float)*src1->ne[0] && dst->nb[1] == sizeof(float)*dst->ne[0];
 }
 
+enum class mmid_route {
+    mmvq_fused,
+    device_sched,
+    host,
+};
+
+struct mmid_plan {
+    mmid_route route;
+    bool       needs_sync;
+    bool       reorders_src0;
+};
+
+// Single decision point for the MMID path. Graph capture consumes the flags
+// now; the dispatcher still uses the same predicates and will switch next.
+static mmid_plan build_mmid_plan(const ggml_tensor * dst, dpct::queue_ptr stream) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+
+    mmid_plan plan = { mmid_route::host, true, false };
+    if (!src0 || !src1 || !ids || ggml_backend_buffer_is_sycl_split(src0->buffer)) {
+        return plan;
+    }
+
+    const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+    const bool mmvq_layout = ggml_sycl_mul_mat_id_mmvq_eligible(src0, src1, ids, dst);
+    const bool mmvq_type = reordered ? ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0->type)
+                                     : ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
+
+    // mmvq_fused calls opt_for_reorder_id before it runs, even when the reorder
+    // variant then rejects the type.
+    plan.reorders_src0 = (mmvq_layout && ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type)) ||
+                         src0->type == GGML_TYPE_MXFP4 ||
+                         (ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
+                          g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+                          ggml_sycl_xmx_gather_type_enabled(src0->type));
+
+    if (mmvq_layout) {
+        plan.needs_sync = !mmvq_type;
+        plan.route      = mmvq_type ? mmid_route::mmvq_fused : mmid_route::host;
+        return plan;
+    }
+
+    const bool grouped_ok = ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
+        ggml_sycl_grouped_dequant_gemm_device_supported(src0->type, reordered, ggml_sycl_src1_prec(dst),
+            src0->ne[2], ids->ne[0], ids->ne[1], src0->ne[1], src0->ne[0], stream);
+    plan.needs_sync = !grouped_ok;
+    plan.route      = grouped_ok ? mmid_route::device_sched : mmid_route::host;
+    return plan;
+}
+
 // GGML_SYCL_MMID_TIMING: time the fallback MoE path, the host round trip is the only stage the GPU cannot overlap
 struct ggml_sycl_mmid_timing {
     std::atomic<int64_t> t_wait{0};
@@ -7214,31 +7265,11 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
 // returns true when ggml_sycl_mul_mat_id takes the fallback path that requires stream synchronization:
 // neither the fused MMVQ path nor the device-scheduled grouped GEMM (GGML_SYCL_MMID_SCHED) handles dst
 static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, const ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-    const ggml_tensor * ids = dst->src[2];
-    if (!src0 || !src1 || !ids || ggml_backend_buffer_is_sycl_split(src0->buffer)) {
-        return true;
-    }
-    const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-    if (ggml_sycl_mul_mat_id_mmvq_eligible(src0, src1, ids, dst)) {
-        return reordered ? !ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0->type) :
-                           !ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
-    }
-    return !ggml_sycl_mul_mat_id_device_sched_eligible(dst) ||
-           !ggml_sycl_grouped_dequant_gemm_device_supported(src0->type, reordered, ggml_sycl_src1_prec(dst),
-               src0->ne[2], ids->ne[0], ids->ne[1], src0->ne[1], src0->ne[0], ctx->stream());
+    return build_mmid_plan(dst, ctx->stream()).needs_sync;
 }
 
-// mirrors the paths in ggml_sycl_mul_mat_id() that call opt_for_reorder_id()
-static bool mul_mat_id_reorders_src0(const ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];
-    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst) || src0->type == GGML_TYPE_MXFP4) {
-        return true;
-    }
-    return ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
-           g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
-           ggml_sycl_xmx_gather_type_enabled(src0->type);
+static bool mul_mat_id_reorders_src0(ggml_backend_sycl_context * ctx, const ggml_tensor * dst) {
+    return build_mmid_plan(dst, ctx->stream()).reorders_src0;
 }
 
 // true when the node and its SYCL sources live in this device's buffers (no split or other-device buffers)
@@ -7286,7 +7317,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
 
         // Reorder expert weights before recording, so the reorder state that
         // ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
-        if (node_op == GGML_OP_MUL_MAT_ID && mul_mat_id_reorders_src0(node)) {
+        if (node_op == GGML_OP_MUL_MAT_ID && mul_mat_id_reorders_src0(ctx, node)) {
             opt_for_reorder_id(ctx, node->src[0]);
         }
 
