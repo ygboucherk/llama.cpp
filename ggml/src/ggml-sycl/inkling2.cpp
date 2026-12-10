@@ -222,8 +222,14 @@ static bool inkling2_match_relbias(const ggml_cgraph * cgraph, int i, ggml_sycl_
 
 
 
+static size_t inkling2_view_offset(const ggml_tensor * view) {
+    size_t off = 0;
+    memcpy(&off, view->op_params, sizeof(off));
+    return off;
+}
+
 static bool inkling2_match_conv(const ggml_cgraph * cgraph, int i, ggml_sycl_inkling2_args & args) {
-    // CONCAT [VIEW] CPY SSM_CONV RESHAPE ADD SCALE [ADD]; the state store views are skipped
+    // CONCAT [VIEW] CPY SSM_CONV RESHAPE (ADD SCALE | taps... ADD SCALE) [ADD]
     if (i + 5 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_CONCAT) {
         return false;
     }
@@ -244,11 +250,8 @@ static bool inkling2_match_conv(const ggml_cgraph * cgraph, int i, ggml_sycl_ink
     const ggml_tensor * store  = cgraph->nodes[j];
     const ggml_tensor * conv   = cgraph->nodes[j + 1];
     const ggml_tensor * res    = cgraph->nodes[j + 2];
-    const ggml_tensor * add    = cgraph->nodes[j + 3];
-    const ggml_tensor * scale  = cgraph->nodes[j + 4];
 
-    if (store->op != GGML_OP_CPY || conv->op != GGML_OP_SSM_CONV ||
-        res->op != GGML_OP_RESHAPE || add->op != GGML_OP_ADD || scale->op != GGML_OP_SCALE) {
+    if (store->op != GGML_OP_CPY || conv->op != GGML_OP_SSM_CONV || res->op != GGML_OP_RESHAPE) {
         return false;
     }
 
@@ -273,22 +276,142 @@ static bool inkling2_match_conv(const ggml_cgraph * cgraph, int i, ggml_sycl_ink
         cell->ne[0] != past->ne[0]*past->ne[1] || cell->ne[1] != past->ne[2]) {
         return false;
     }
-    if (add->src[1] != res || add->src[0]->data != cur->data || scale->src[0] != add ||
-        !ggml_are_same_shape(add->src[0], scale)) {
-        return false;
-    }
 
-    int out = j + 4;
     const ggml_tensor * residual = nullptr;
-    if (j + 5 < cgraph->n_nodes && cgraph->nodes[j + 5]->op == GGML_OP_ADD) {
-        const ggml_tensor * r = cgraph->nodes[j + 5];
-        if (r->src[0] == scale) {
-            residual = r->src[1];
-            out = j + 5;
-        } else if (r->src[1] == scale) {
-            residual = r->src[0];
-            out = j + 5;
+    const ggml_tensor * dyn3     = nullptr;
+    int out = -1;
+    int scale_idx = -1;
+    int64_t concat_uses = 2;
+
+    if (cgraph->nodes[j + 3]->op == GGML_OP_ADD) {
+        const ggml_tensor * add   = cgraph->nodes[j + 3];
+        const ggml_tensor * scale = cgraph->nodes[j + 4];
+
+        if (scale->op != GGML_OP_SCALE || add->src[1] != res || add->src[0]->data != cur->data ||
+            scale->src[0] != add || !ggml_are_same_shape(add->src[0], scale)) {
+            return false;
         }
+        out = j + 4;
+        scale_idx = j + 4;
+        if (j + 5 < cgraph->n_nodes && cgraph->nodes[j + 5]->op == GGML_OP_ADD) {
+            const ggml_tensor * r = cgraph->nodes[j + 5];
+            if (r->src[0] == scale) {
+                residual = r->src[1];
+                out = j + 5;
+            } else if (r->src[1] == scale) {
+                residual = r->src[0];
+                out = j + 5;
+            }
+        }
+    } else if (cgraph->nodes[j + 3]->op == GGML_OP_VIEW) {
+        const int64_t nc  = w->ne[0];
+        const int64_t nch = res->ne[0];
+        int idx = j + 3;
+        const ggml_tensor * prev = res;
+
+        for (int64_t lag = 0; lag < nc; ++lag) {
+            if (idx + (lag == 0 ? 9 : 8) > cgraph->n_nodes) {
+                return false;
+            }
+
+            const ggml_tensor * win = cgraph->nodes[idx];
+            if (win->op != GGML_OP_VIEW || win->view_src != concat ||
+                inkling2_view_offset(win) != (size_t) (nc - 1 - lag)*concat->nb[0] ||
+                win->ne[0] != cur->ne[0] || win->ne[1] != cur->ne[1] || win->ne[2] != cur->ne[2]) {
+                return false;
+            }
+            ++idx;
+
+            const ggml_tensor * tr = cgraph->nodes[idx];
+            if (tr->op != GGML_OP_TRANSPOSE || tr->src[0] != win) {
+                return false;
+            }
+            ++idx;
+
+            const ggml_tensor * cont = cgraph->nodes[idx];
+            if (cont->op != GGML_OP_CONT || cont->src[0] != tr) {
+                return false;
+            }
+            ++idx;
+
+            const ggml_tensor * win3 = cgraph->nodes[idx];
+            if (win3->op != GGML_OP_RESHAPE || win3->src[0] != cont ||
+                win3->ne[0]*win3->ne[1]*win3->ne[2] != cur->ne[0]*cur->ne[1]*cur->ne[2]) {
+                return false;
+            }
+            ++idx;
+
+            if (lag == 0) {
+                dyn3 = cgraph->nodes[idx];
+                if (dyn3->op != GGML_OP_RESHAPE || dyn3->type != GGML_TYPE_F32 ||
+                    dyn3->nb[0] != sizeof(float) || dyn3->ne[0] != nc || dyn3->ne[1] < 1 ||
+                    dyn3->ne[2] != cur->ne[0]*cur->ne[2] || nch % dyn3->ne[1] != 0) {
+                    return false;
+                }
+                ++idx;
+            }
+
+            const ggml_tensor * tap = cgraph->nodes[idx];
+            if (tap->op != GGML_OP_VIEW || tap->view_src != dyn3->view_src ||
+                inkling2_view_offset(tap) != dyn3->view_offs + (size_t) lag*dyn3->nb[0] ||
+                tap->ne[0] != 1 || tap->ne[1] != dyn3->ne[1] || tap->ne[2] != dyn3->ne[2]) {
+                return false;
+            }
+            ++idx;
+
+            const ggml_tensor * mul = cgraph->nodes[idx];
+            if (mul->op != GGML_OP_MUL || mul->src[0] != win3 || mul->src[1] != tap) {
+                return false;
+            }
+            ++idx;
+
+            const ggml_tensor * term = cgraph->nodes[idx];
+            if (term->op != GGML_OP_RESHAPE || term->src[0] != mul ||
+                term->ne[0] != res->ne[0] || term->ne[1] != res->ne[1]) {
+                return false;
+            }
+            ++idx;
+
+            const ggml_tensor * add = cgraph->nodes[idx];
+            if (add->op != GGML_OP_ADD || add->src[0] != prev || add->src[1] != term) {
+                return false;
+            }
+            prev = add;
+            ++idx;
+        }
+
+        if (idx + 2 > cgraph->n_nodes) {
+            return false;
+        }
+        const ggml_tensor * add2 = cgraph->nodes[idx];
+        if (add2->op != GGML_OP_ADD || add2->src[0]->data != cur->data || add2->src[1] != prev ||
+            !ggml_are_same_shape(add2->src[0], res)) {
+            return false;
+        }
+        ++idx;
+
+        const ggml_tensor * scale = cgraph->nodes[idx];
+        if (scale->op != GGML_OP_SCALE || scale->src[0] != add2 || scale->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(scale) || !ggml_are_same_shape(scale, res)) {
+            return false;
+        }
+        scale_idx = idx;
+        out = idx;
+        ++idx;
+
+        if (idx < cgraph->n_nodes && cgraph->nodes[idx]->op == GGML_OP_ADD) {
+            const ggml_tensor * r = cgraph->nodes[idx];
+            if (r->src[0] == scale) {
+                residual = r->src[1];
+                out = idx;
+            } else if (r->src[1] == scale) {
+                residual = r->src[0];
+                out = idx;
+            }
+        }
+        concat_uses = 2 + nc;
+    } else {
+        return false;
     }
 
     ggml_tensor * dst = cgraph->nodes[out];
@@ -302,17 +425,19 @@ static bool inkling2_match_conv(const ggml_cgraph * cgraph, int i, ggml_sycl_ink
 
     // the state store CPY is a view of the recurrent state, so ggml_can_fuse_subgraph_ext()
     // rejects it; check the chain uses by hand instead
-    if (ggml_node_get_use_count(cgraph, i) != 2 || ggml_node_get_use_count(cgraph, last_idx) != 1 ||
-        ggml_node_get_use_count(cgraph, j) != 0 || ggml_node_get_use_count(cgraph, j + 1) != 1 ||
-        ggml_node_get_use_count(cgraph, j + 2) != 1 || ggml_node_get_use_count(cgraph, j + 3) != 1 ||
-        (out == j + 5 && ggml_node_get_use_count(cgraph, j + 4) != 1)) {
+    if (ggml_node_get_use_count(cgraph, i) != concat_uses ||
+        ggml_node_get_use_count(cgraph, last_idx) != 1 ||
+        ggml_node_get_use_count(cgraph, j) != 0 ||
+        ggml_node_get_use_count(cgraph, j + 1) != 1 ||
+        ggml_node_get_use_count(cgraph, j + 2) != 1 ||
+        (residual && ggml_node_get_use_count(cgraph, scale_idx) != 1)) {
         return false;
     }
     if ((concat->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (conv->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
-        (res->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (add->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+        (res->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
         (concat->flags & GGML_TENSOR_FLAG_OUTPUT) || (conv->flags & GGML_TENSOR_FLAG_OUTPUT) ||
-        (res->flags & GGML_TENSOR_FLAG_OUTPUT) || (add->flags & GGML_TENSOR_FLAG_OUTPUT) ||
-        (out != j + 4 && (scale->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+        (res->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        (out != scale_idx && (cgraph->nodes[scale_idx]->flags & GGML_TENSOR_FLAG_OUTPUT))) {
         return false;
     }
     // dst may reuse the conv input (the scale writes after the residual add), so the dispatch
@@ -321,7 +446,9 @@ static bool inkling2_match_conv(const ggml_cgraph * cgraph, int i, ggml_sycl_ink
         (residual && !inkling2_same_or_disjoint(dst, residual)) ||
         inkling2_overlap(cell, cur) || inkling2_overlap(cell, past) || inkling2_overlap(cell, dst) ||
         inkling2_overlap(res, past) || inkling2_overlap(res, cur) || inkling2_overlap(res, w) ||
-        (residual && inkling2_overlap(res, residual))) {
+        (residual && inkling2_overlap(res, residual)) ||
+        (dyn3 && (inkling2_overlap(res, dyn3) || inkling2_overlap(past, dyn3) ||
+                  inkling2_overlap(cell, dyn3)))) {
         return false;
     }
 
@@ -333,8 +460,9 @@ static bool inkling2_match_conv(const ggml_cgraph * cgraph, int i, ggml_sycl_ink
     args.src[2]  = w;
     args.src[3]  = cell;
     args.src[4]  = residual;
-    args.node[0] = scale;
+    args.node[0] = cgraph->nodes[scale_idx];
     args.node[1] = res;
+    args.node[2] = dyn3;
     return true;
 }
 
@@ -564,11 +692,12 @@ static void inkling2_relbias_kernel(sycl::queue * q, const float * tab_ptr, cons
 
 
 
-template <bool has_residual, int NC>
+template <bool has_residual, int NC, bool has_dynamic>
 static void inkling2_conv_kernel(sycl::queue * q, const float * past, const float * cur, const float * w,
-                                 const float * residual, float * dst, int n_col, int nc, int nch, int n_tok,
-                                 int n_seq, int64_t past_c, int64_t past_s, int64_t cur_t, int64_t cur_s,
-                                 int64_t w_c, int64_t res_t, int64_t dst_t, float scale) {
+                                 const float * residual, const float * dynamic, int d_per_head,
+                                 int64_t dyn_s1, int64_t dyn_s2, float * dst, int n_col, int nc, int nch,
+                                 int n_tok, int n_seq, int64_t past_c, int64_t past_s, int64_t cur_t,
+                                 int64_t cur_s, int64_t w_c, int64_t res_t, int64_t dst_t, float scale) {
     const size_t total = (size_t) nch * n_tok * n_seq;
     const size_t wg = 256;
     const size_t ng = (total + wg - 1) / wg;
@@ -583,6 +712,13 @@ static void inkling2_conv_kernel(sycl::queue * q, const float * past, const floa
             const int t = (idx / nch) % n_tok;
             const int s = idx / ((size_t) nch * n_tok);
 
+            const int tok = s*n_tok + t;
+            const float * dt = nullptr;
+            if constexpr (has_dynamic) {
+                const int head = c / d_per_head;
+                dt = dynamic + (int64_t) tok*dyn_s2 + (int64_t) head*dyn_s1;
+            }
+
             float sum = 0.0f;
             if constexpr (NC > 0) {
                 #pragma unroll
@@ -591,7 +727,11 @@ static void inkling2_conv_kernel(sycl::queue * q, const float * past, const floa
                     const float x = ti < n_col
                         ? past[(int64_t) s*past_s + (int64_t) c*past_c + ti]
                         : cur[(int64_t) s*cur_s + (int64_t) (ti - n_col)*cur_t + c];
-                    sum += x*w[(int64_t) c*w_c + i0];
+                    float wv = w[(int64_t) c*w_c + i0];
+                    if constexpr (has_dynamic) {
+                        wv += dt[NC - 1 - i0];
+                    }
+                    sum += x*wv;
                 }
             } else {
                 for (int i0 = 0; i0 < nc; ++i0) {
@@ -599,7 +739,11 @@ static void inkling2_conv_kernel(sycl::queue * q, const float * past, const floa
                     const float x = ti < n_col
                         ? past[(int64_t) s*past_s + (int64_t) c*past_c + ti]
                         : cur[(int64_t) s*cur_s + (int64_t) (ti - n_col)*cur_t + c];
-                    sum += x*w[(int64_t) c*w_c + i0];
+                    float wv = w[(int64_t) c*w_c + i0];
+                    if constexpr (has_dynamic) {
+                        wv += dt[nc - 1 - i0];
+                    }
+                    sum += x*wv;
                 }
             }
 
@@ -842,35 +986,42 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
             const int64_t cell_s = cell->nb[1]/sizeof(float);
 
             const ggml_tensor * res = args.node[1];
+            const ggml_tensor * dyn = args.node[2];
 
             const float * pd = (const float *) past->data;
             const float * cd = (const float *) cur->data;
             const float * wd = (const float *) w->data;
             const float * rd = residual ? (const float *) residual->data : nullptr;
+            const float * yd = dyn ? (const float *) dyn->data : nullptr;
             float       * ed = (float *) cell->data;
 
+            const int d_per_head = dyn ? nch / (int) dyn->ne[1] : 1;
+            const int64_t dyn_s1 = dyn ? dyn->nb[1]/sizeof(float) : 0;
+            const int64_t dyn_s2 = dyn ? dyn->nb[2]/sizeof(float) : 0;
+
             const bool direct = !inkling2_overlap(args.dst, cur) && !inkling2_overlap(args.dst, past) &&
-                                !inkling2_overlap(args.dst, w) &&
+                                !inkling2_overlap(args.dst, w) && (!dyn || !inkling2_overlap(args.dst, dyn)) &&
                                 (!residual || inkling2_same_or_disjoint(args.dst, residual));
             float * dd = (float *) (direct ? args.dst->data : res->data);
 
-            if (residual) {
-                if (nc == 4) {
-                    inkling2_conv_kernel<true, 4>(q, pd, cd, wd, rd, dd, n_col, nc, nch, n_tok, n_seq,
-                        past_c, past_s, cur_t, cur_s, w_c, res_t, dst_t, scale);
+#define INKLING2_CONV_LAUNCH(HR, NC, HD) \
+            inkling2_conv_kernel<HR, NC, HD>(q, pd, cd, wd, rd, yd, d_per_head, dyn_s1, dyn_s2, dd, \
+                n_col, nc, nch, n_tok, n_seq, past_c, past_s, cur_t, cur_s, w_c, res_t, dst_t, scale)
+
+            if (dyn) {
+                if (residual) {
+                    if (nc == 4) { INKLING2_CONV_LAUNCH(true,  4, true); } else { INKLING2_CONV_LAUNCH(true,  0, true); }
                 } else {
-                    inkling2_conv_kernel<true, 0>(q, pd, cd, wd, rd, dd, n_col, nc, nch, n_tok, n_seq,
-                        past_c, past_s, cur_t, cur_s, w_c, res_t, dst_t, scale);
+                    if (nc == 4) { INKLING2_CONV_LAUNCH(false, 4, true); } else { INKLING2_CONV_LAUNCH(false, 0, true); }
                 }
             } else {
-                if (nc == 4) {
-                    inkling2_conv_kernel<false, 4>(q, pd, cd, wd, rd, dd, n_col, nc, nch, n_tok, n_seq,
-                        past_c, past_s, cur_t, cur_s, w_c, res_t, dst_t, scale);
+                if (residual) {
+                    if (nc == 4) { INKLING2_CONV_LAUNCH(true,  4, false); } else { INKLING2_CONV_LAUNCH(true,  0, false); }
                 } else {
-                    inkling2_conv_kernel<false, 0>(q, pd, cd, wd, rd, dd, n_col, nc, nch, n_tok, n_seq,
-                        past_c, past_s, cur_t, cur_s, w_c, res_t, dst_t, scale);
+                    if (nc == 4) { INKLING2_CONV_LAUNCH(false, 4, false); } else { INKLING2_CONV_LAUNCH(false, 0, false); }
                 }
             }
+#undef INKLING2_CONV_LAUNCH
             inkling2_conv_state_kernel(q, pd, cd, ed, n_col, nch, n_tok, n_seq,
                 past_c, past_s, cur_t, cur_s, cell_s);
 
