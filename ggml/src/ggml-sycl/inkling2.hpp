@@ -7,7 +7,7 @@
 enum ggml_sycl_inkling2_fusion {
     GGML_SYCL_INKLING2_NONE,
     GGML_SYCL_INKLING2_MIX,       // RMS_NORM CONCAT TRANSPOSE CONT REPEAT MUL_MAT SOFT_MAX MUL_MAT
-    GGML_SYCL_INKLING2_RELBIAS,   // SUB PERMUTE CONT GET_ROWS RESHAPE PERMUTE CONT CPY ADD [CPY]
+    GGML_SYCL_INKLING2_RELBIAS,   // MUL_MAT [SUB] PERMUTE CONT GET_ROWS RESHAPE PERMUTE CONT [ADD] [CPY]
     GGML_SYCL_INKLING2_CTRL_NORM, // RMS_NORM RMS_NORM CONCAT
     GGML_SYCL_INKLING2_CTRL_TAIL, // TANH MUL SUB TANH MUL ADD
 };
@@ -19,7 +19,7 @@ struct ggml_sycl_inkling2_args {
 
     ggml_tensor * dst = nullptr;
 
-    const ggml_tensor * src[4]  = {};
+    const ggml_tensor * src[5]  = {};
     const ggml_tensor * node[6] = {};
 };
 

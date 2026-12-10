@@ -18,7 +18,7 @@ fuses in `ggml-cuda/inkling2.cu`.
 Implemented:
 
 - `MIX`: `RMS_NORM CONCAT TRANSPOSE CONT REPEAT MUL_MAT SOFT_MAX MUL_MAT`
-- `RELBIAS`: `SUB PERMUTE CONT GET_ROWS RESHAPE PERMUTE CONT CPY ADD [CPY]`
+- `RELBIAS`: `MUL_MAT [SUB] PERMUTE CONT GET_ROWS RESHAPE PERMUTE CONT [ADD] [CPY]`; the padded bias table is projected and gathered in the kernel, only the gathered bias is written
 - `CTRL_NORM`: `RMS_NORM RMS_NORM CONCAT`
 - `CTRL_TAIL`: `TANH MUL SUB TANH MUL ADD`
 
