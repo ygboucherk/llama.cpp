@@ -4,7 +4,7 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), measured at build `63356604f` with the 8-row llama-bench
+`SYCL0_shared`), measured at build `0ef509447` with the 8-row llama-bench
 output cap, direct fill:
 
 ```sh
@@ -16,11 +16,11 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
 | pp128 | 15.9 | 1330 MiB | 8723 MiB |
-| pp256 | 23.1 | 1376 MiB | 8769 MiB |
-| pp512 | 32.3 | 1568 MiB | 8961 MiB |
-| pp1024 | 37.7 | 2030 MiB | 9423 MiB |
-| pp2048 | 34.8 | 2602 MiB | 9995 MiB |
-| pp2048 -ub 2048 | 36.0 | 3594 MiB | 10987 MiB |
+| pp256 | 24.1 | 1376 MiB | 8769 MiB |
+| pp512 | 32.8 | 1568 MiB | 8961 MiB |
+| pp1024 | 38.0 | 2030 MiB | 9423 MiB |
+| pp2048 | 35.7 | 2602 MiB | 9995 MiB |
+| pp2048 -ub 2048 | 35.6 | 3594 MiB | 10987 MiB |
 
 Measured on a Debian 13 laptop with an Intel Core i5-1235U (Iris Xe, 80 EU) and
 8 GB of DDR4, with `platform_profile=performance` (`powerprofilesctl get` =
@@ -29,7 +29,8 @@ Output reserve section in `docs/development/inkling2-streaming.md` for what the
 cap changes.
 
 The `pp2048 -ub 2048` row processes the prompt as one ubatch instead of two; it
-fits only with the output cap.
+fits only with the output cap. On this build it is within noise of the default
+(two runs: 35.4 and 35.7 t/s), so the earlier +3% did not reproduce.
 
 The ring is 1221.70 MiB in every run; the total grows with the compute
 buffers. Non-reclaimable is the ring plus the pinned host and device compute and

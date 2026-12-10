@@ -225,7 +225,9 @@ in this set); pp256 spreads by about +/-1.2 t/s. pp2048 is processed as two
 ubatches of 1024 by default, so its per-expert width matches pp1024 and the
 larger KV and attention explain the lower rate. With `-ub 2048` it reaches
 36.0 t/s at 3594 MiB non-reclaimable, only +3% over the default because the
-pass is fill-bound. The short completion test still produced coherent text.
+pass is fill-bound. On build `0ef509447` the two are within noise (35.7 vs
+35.7 t/s), so the +3% does not reproduce. The short completion test still
+produced coherent text.
 
 ## Output reserve (`n_outputs_max`)
 
