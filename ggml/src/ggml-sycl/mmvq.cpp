@@ -436,67 +436,6 @@ bool ggml_sycl_mul_mat_vec_q_ncols_supports_type(enum ggml_type src0_type) {
     }
 }
 
-// Weight-side unpack of one K sub-block, shared by all activation columns of a
-// tiled row. The vec_dot versions redo this for every column.
-template <typename block_q_t> struct mmvq_tiled_prep { static constexpr bool supported = false; };
-
-template <> struct mmvq_tiled_prep<block_iq1_s> {
-    static constexpr bool supported = true;
-    static __dpct_inline__ void prep(const block_iq1_s * x, int iqs, int w[8], float sc[2]) {
-        const uint16_t qh = x->qh[iqs];
-        sc[0] = (float) x->d * (2 * ((qh >> 12) & 7) + 1);
-        sc[1] = qh & 0x8000 ? -1 - IQ1S_DELTA : -1 + IQ1S_DELTA;
-#pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            const uint32_t grid = iq1s_grid_gpu[x->qs[4 * iqs + l] | (((qh >> (3 * l)) & 7) << 8)];
-            w[2 * l + 0] = grid & 0x0f0f0f0f;
-            w[2 * l + 1] = (grid >> 4) & 0x0f0f0f0f;
-        }
-    }
-    static __dpct_inline__ float dot(const int w[8], const block_q8_1 * y, const float sc[2]) {
-        const int * q8 = (const int *) y->qs;
-        int sumi = 0;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            sumi = dpct::dp4a(q8[k], w[k], sumi);
-        }
-        return sc[0] * (sumi * (float) y->ds[0] + sc[1] * (float) y->ds[1]);
-    }
-};
-
-template <> struct mmvq_tiled_prep<block_q2_0> {
-    static constexpr bool supported = true;
-    static __dpct_inline__ int unpack2(uint32_t q) {
-        int vi = 0;
-        vi |= (((q >> 0) & 0x3) & 0xFF) << 0;
-        vi |= (((q >> 2) & 0x3) & 0xFF) << 8;
-        vi |= (((q >> 4) & 0x3) & 0xFF) << 16;
-        vi |= (((q >> 6) & 0x3) & 0xFF) << 24;
-        return vi;
-    }
-    static __dpct_inline__ void prep(const block_q2_0 * x, int iqs, int w[8], float sc[2]) {
-        const int v0 = get_int_from_uint8(x->qs, iqs);
-        const int v1 = get_int_from_uint8(x->qs, iqs + QI2_0);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            w[j]     = unpack2((uint32_t) v0 >> (8 * j));
-            w[4 + j] = unpack2((uint32_t) v1 >> (8 * j));
-        }
-        sc[0] = (float) x->d;
-    }
-    static __dpct_inline__ float dot(const int w[8], const block_q8_1 * y, const float sc[2]) {
-        int s0 = 0;
-        int s1 = 0;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            s0 = dpct::dp4a(*((const int *) y[0].qs + j), w[j], s0);
-            s1 = dpct::dp4a(*((const int *) y[1].qs + j), w[4 + j], s1);
-        }
-        return sc[0] * ((s0 * (float) y[0].ds[0] - 0.5f * (float) y[0].ds[1]) +
-                        (s1 * (float) y[1].ds[0] - 0.5f * (float) y[1].ds[1]));
-    }
-};
-
 // Tiled MMVQ: copy all K blocks of one weight row into local memory once, then sweep
 // every routed row. One launch per expert row tile, one global weight read per row.
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_sycl_t vec_dot_q_sycl, int MAX_BLOCKS>
@@ -540,19 +479,9 @@ static void mul_mat_vec_q_ncols_tiled(
             const void * xb = (const void *) (w_local + i * BLOCK_SIZE);
             if (lane < qi / vdr) {
                 const int iqs = vdr * lane;
-                if constexpr (mmvq_tiled_prep<block_q_t>::supported) {
-                    int w[8];
-                    float sc[2];
-                    mmvq_tiled_prep<block_q_t>::prep((const block_q_t *) xb, iqs, w, sc);
-                    for (int j = 0; j < nc; ++j) {
-                        const block_q8_1 * yb = &y[(c0 + j) * stride_col_y + iby];
-                        tmp[j] += mmvq_tiled_prep<block_q_t>::dot(w, yb, sc);
-                    }
-                } else {
-                    for (int j = 0; j < nc; ++j) {
-                        const block_q8_1 * yb = &y[(c0 + j) * stride_col_y + iby];
-                        tmp[j] += vec_dot_q_sycl(xb, yb, iqs);
-                    }
+                for (int j = 0; j < nc; ++j) {
+                    const block_q8_1 * yb = &y[(c0 + j) * stride_col_y + iby];
+                    tmp[j] += vec_dot_q_sycl(xb, yb, iqs);
                 }
             }
         }
