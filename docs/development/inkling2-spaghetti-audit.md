@@ -211,3 +211,17 @@ plan is the next step, before splitting the host path.
 
 Regression check: PPL 1.1095 +/- 0.03156 (was 1.1094 +/- 0.03150), France
 question unchanged, graphs reused 47.
+
+### MMID plan, step 2
+
+The dispatcher now gates the fused decode path on `plan.route`. The XMX
+grouped attempt is `mmid_try_device_sched()` and the whole host fallback is
+`mmid_run_host()`, so the top-level `ggml_sycl_mul_mat_id()` is small.
+
+The device-scheduled attempt is still called unconditionally rather than on
+`plan.route == device_sched`: the Q8_0-to-F32 conversion changes the
+eligibility after the plan is built, and the XMX path cannot be tested on this
+host. The helper's own `grouped_ok` check is the real gate.
+
+Next: split `mmid_run_host()` into prepare / run / finish, which is the part
+that still owns the schedule vectors, the pool buffers, and the `prev_event`.

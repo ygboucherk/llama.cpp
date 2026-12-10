@@ -5906,61 +5906,29 @@ struct ggml_sycl_mmid_timing {
 };
 static ggml_sycl_mmid_timing g_mmid_timing;
 
-static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
-                                 ggml_tensor *dst) try {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
-    const ggml_tensor *src0 = dst->src[0];
-    const ggml_tensor *src1 = dst->src[1];
-    GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer) && "mul_mat_id does not support split buffers");
-
-    const ggml_tensor *ids = dst->src[2];
+static bool mmid_try_device_sched(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
     GGML_TENSOR_BINARY_OP_LOCALS
-
     const queue_ptr stream = ctx.stream();
-
-    const int64_t n_as = ne02;
+    const int64_t n_as  = ne02;
     const int64_t n_ids = ids->ne[0];
 
-    if (getenv("GGML_SYCL_MMID_CHECK") != nullptr) {
-        fprintf(stderr, "mmid: type=%s src0 ne=[%lld,%lld,%lld] nb=[%zu,%zu,%zu] view=%d ptr=%p "
-                "src1 ne=[%lld,%lld,%lld] nb=[%zu,%zu,%zu] dst ne=[%lld,%lld,%lld] nb=[%zu,%zu,%zu] "
-                "ids ne=[%lld,%lld] nb=[%zu,%zu] cont=%d row11=%d row1=%d\n",
-                ggml_type_name(src0->type),
-                (long long) ne00, (long long) ne01, (long long) ne02, nb00, nb01, nb02,
-                src0->view_src != nullptr, (void *) src0->data,
-                (long long) ne10, (long long) ne11, (long long) ne12, nb10, nb11, nb12,
-                (long long) ne0, (long long) ne1, (long long) ne2, nb0, nb1, nb2,
-                (long long) ids->ne[0], (long long) ids->ne[1], ids->nb[0], ids->nb[1],
-                ggml_is_contiguous(src0), nb11 == sizeof(float)*ne10, nb1 == sizeof(float)*ne0);
-    }
-
-    if (ne12 == 1) {
-        if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, src1, ids, dst)) {
-            return;
-        }
-    }
-    GGML_ASSERT(!ggml_sycl_mul_mat_id_should_use_mmvq(dst));
-
-    // The per-expert loop below reads the experts in whatever layout they have: reorder MXFP4 here as well, so prompt processing does not depend on a single-token decode having run first.
-    if (src0->type == GGML_TYPE_MXFP4) {
-        opt_for_reorder_id(&ctx, src0);
-    }
-
-    if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
-        ggml_sycl_xmx_gather_type_enabled(src0->type)) {
-        opt_for_reorder_id(&ctx, src0);
-    }
     const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
     const bool grouped_ok = ggml_sycl_grouped_dequant_gemm_device_supported(src0->type, reordered,
         GGML_PREC_UNDEFINED, n_as, n_ids, ids->ne[1], ne01, ne10, stream);
+    if (!grouped_ok) {
+        return false;
+    }
 
     // Q8_0 B: dequantize to F32 only when the grouped F32 GEMM can run
-    const size_t src1_f32_size = grouped_ok && src1->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(src1)
+    const size_t src1_f32_size = src1->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(src1)
         ? sizeof(float)*ggml_nelements(src1) : 0;
     ggml_sycl_pool_alloc<char> src1_f32_alloc(ctx.pool(), src1_f32_size > 0 ? src1_f32_size : 1);
     ggml_tensor src1_f32;
     const ggml_tensor * src1_dev = src1;
-    if (grouped_ok && src1->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(src1)) {
+    if (src1->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(src1)) {
         float * f32 = (float *) src1_f32_alloc.get();
         const to_fp32_sycl_t to_fp32 = ggml_get_to_fp32_sycl(src1->type, dst);
         if (f32 != nullptr && to_fp32 != nullptr) {
@@ -5977,55 +5945,46 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     }
     ggml_tensor dst_g = *dst;
     dst_g.src[1] = const_cast<ggml_tensor *>(src1_dev);
-    if (ggml_sycl_mul_mat_id_device_sched_eligible(&dst_g)) {
-        const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1_dev->data, nullptr, src1_dev->ne[1], src1_dev->nb[1], src1_dev->nb[2] };
-        const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
-        if (ggml_sycl_grouped_dequant_gemm_device(src0->type, reordered, src0->data, nb02, src1_rows,
-                src1_dev->type == GGML_TYPE_F32 ? GGML_PREC_UNDEFINED : ggml_sycl_src1_prec(dst), dst_rows, (const int32_t *) ids->data, ids->nb[1], n_as, n_ids,
-                ids->ne[1], ne01, ne10, ctx.pool(), stream)) {
-            // the device schedule drops skipped slots (id == -1), so their dst rows are zeroed here
-            const char * ids_data = (const char *) ids->data;
-            const size_t ids_nb1  = ids->nb[1];
-            char *       dst_data = (char *) dst->data;
-            const int    nth      = (int) std::min<int64_t>(ne0, 256);
-            stream->parallel_for(
-                sycl::nd_range<2>(sycl::range<2>(ids->ne[1], n_ids * nth), sycl::range<2>(1, nth)),
-                [=](sycl::nd_item<2> item) {
-                    const int64_t iid1 = item.get_group(0);
-                    const int64_t id   = item.get_group(1);
-                    if (*(const int32_t *) (ids_data + iid1*ids_nb1 + id*sizeof(int32_t)) != -1) {
-                        return;
-                    }
-                    float * row = (float *) (dst_data + id*nb1 + iid1*nb2);
-                    for (int64_t j = item.get_local_id(1); j < ne0; j += nth) {
-                        row[j] = 0.0f;
-                    }
-                });
-            return;
-        }
+    if (!ggml_sycl_mul_mat_id_device_sched_eligible(&dst_g)) {
+        return false;
     }
-
-    const bool   mmid_timing = getenv("GGML_SYCL_MMID_TIMING") != nullptr;
-    const int64_t t_mm0 = mmid_timing ? ggml_time_us() : 0;
-
-    // gate/up and down share the ids, so only the first of the pair pays for the readback and sort
-    const int64_t ids_n_tokens = ids->ne[1];
-    const bool ids_cached = ctx.mmid.matches(ids, n_as, n_ids, ids_n_tokens, ids->nb[0], ids->nb[1]);
-
-    if (!ids_cached) {
-        ctx.mmid.ids_host.resize(ggml_nbytes(ids));
-        sycl::event ev = stream->memcpy(ctx.mmid.ids_host.data(), (const char *) ids->data, ggml_nbytes(ids));
-        ev.wait();
-        ctx.mmid.ids      = ids;
-        ctx.mmid.split    = ctx.mmid.cur_split;
-        ctx.mmid.n_as     = n_as;
-        ctx.mmid.n_ids    = n_ids;
-        ctx.mmid.n_tokens = ids_n_tokens;
-        ctx.mmid.nb0      = ids->nb[0];
-        ctx.mmid.nb1      = ids->nb[1];
+    const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1_dev->data, nullptr, src1_dev->ne[1], src1_dev->nb[1], src1_dev->nb[2] };
+    const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
+    if (!ggml_sycl_grouped_dequant_gemm_device(src0->type, reordered, src0->data, nb02, src1_rows,
+            src1_dev->type == GGML_TYPE_F32 ? GGML_PREC_UNDEFINED : ggml_sycl_src1_prec(dst), dst_rows, (const int32_t *) ids->data, ids->nb[1], n_as, n_ids,
+            ids->ne[1], ne01, ne10, ctx.pool(), stream)) {
+        return false;
     }
-    const char * ids_host = ctx.mmid.ids_host.data();
-    const int64_t t_mm1 = mmid_timing ? ggml_time_us() : 0;
+    // the device schedule drops skipped slots (id == -1), so their dst rows are zeroed here
+    const char * ids_data = (const char *) ids->data;
+    const size_t ids_nb1  = ids->nb[1];
+    char *       dst_data = (char *) dst->data;
+    const int    nth      = (int) std::min<int64_t>(ne0, 256);
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(ids->ne[1], n_ids * nth), sycl::range<2>(1, nth)),
+        [=](sycl::nd_item<2> item) {
+            const int64_t iid1 = item.get_group(0);
+            const int64_t id   = item.get_group(1);
+            if (*(const int32_t *) (ids_data + iid1*ids_nb1 + id*sizeof(int32_t)) != -1) {
+                return;
+            }
+            float * row = (float *) (dst_data + id*nb1 + iid1*nb2);
+            for (int64_t j = item.get_local_id(1); j < ne0; j += nth) {
+                row[j] = 0.0f;
+            }
+        });
+    return true;
+}
+
+static void mmid_run_host(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const char * ids_host,
+                          bool ids_cached, bool mmid_timing, int64_t t_mm0, int64_t t_mm1) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    GGML_TENSOR_BINARY_OP_LOCALS
+    const queue_ptr stream = ctx.stream();
+    const int64_t n_as  = ne02;
+    const int64_t n_ids = ids->ne[0];
 
     ggml_tensor src0_row = *src0;
     ggml_tensor src1_row = *src1;
@@ -6287,6 +6246,80 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         ctx.mmid.prev_event = stream->ext_oneapi_submit_barrier();
         ctx.mmid.prev_valid = true;
     }
+}
+
+static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+                                 ggml_tensor *dst) try {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
+    const ggml_tensor *src0 = dst->src[0];
+    const ggml_tensor *src1 = dst->src[1];
+    GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer) && "mul_mat_id does not support split buffers");
+
+    const ggml_tensor *ids = dst->src[2];
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const queue_ptr stream = ctx.stream();
+
+    const int64_t n_as = ne02;
+    const int64_t n_ids = ids->ne[0];
+
+    if (getenv("GGML_SYCL_MMID_CHECK") != nullptr) {
+        fprintf(stderr, "mmid: type=%s src0 ne=[%lld,%lld,%lld] nb=[%zu,%zu,%zu] view=%d ptr=%p "
+                "src1 ne=[%lld,%lld,%lld] nb=[%zu,%zu,%zu] dst ne=[%lld,%lld,%lld] nb=[%zu,%zu,%zu] "
+                "ids ne=[%lld,%lld] nb=[%zu,%zu] cont=%d row11=%d row1=%d\n",
+                ggml_type_name(src0->type),
+                (long long) ne00, (long long) ne01, (long long) ne02, nb00, nb01, nb02,
+                src0->view_src != nullptr, (void *) src0->data,
+                (long long) ne10, (long long) ne11, (long long) ne12, nb10, nb11, nb12,
+                (long long) ne0, (long long) ne1, (long long) ne2, nb0, nb1, nb2,
+                (long long) ids->ne[0], (long long) ids->ne[1], ids->nb[0], ids->nb[1],
+                ggml_is_contiguous(src0), nb11 == sizeof(float)*ne10, nb1 == sizeof(float)*ne0);
+    }
+
+    const mmid_plan plan = build_mmid_plan(dst, stream);
+    if (plan.route == mmid_route::mmvq_fused) {
+        if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, src1, ids, dst)) {
+            return;
+        }
+    }
+    GGML_ASSERT(!ggml_sycl_mul_mat_id_should_use_mmvq(dst));
+
+    // The per-expert loop below reads the experts in whatever layout they have: reorder MXFP4 here as well, so prompt processing does not depend on a single-token decode having run first.
+    if (src0->type == GGML_TYPE_MXFP4) {
+        opt_for_reorder_id(&ctx, src0);
+    }
+
+    if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+        ggml_sycl_xmx_gather_type_enabled(src0->type)) {
+        opt_for_reorder_id(&ctx, src0);
+    }
+    if (mmid_try_device_sched(ctx, dst)) {
+        return;
+    }
+
+    const bool   mmid_timing = getenv("GGML_SYCL_MMID_TIMING") != nullptr;
+    const int64_t t_mm0 = mmid_timing ? ggml_time_us() : 0;
+
+    // gate/up and down share the ids, so only the first of the pair pays for the readback and sort
+    const int64_t ids_n_tokens = ids->ne[1];
+    const bool ids_cached = ctx.mmid.matches(ids, n_as, n_ids, ids_n_tokens, ids->nb[0], ids->nb[1]);
+
+    if (!ids_cached) {
+        ctx.mmid.ids_host.resize(ggml_nbytes(ids));
+        sycl::event ev = stream->memcpy(ctx.mmid.ids_host.data(), (const char *) ids->data, ggml_nbytes(ids));
+        ev.wait();
+        ctx.mmid.ids      = ids;
+        ctx.mmid.split    = ctx.mmid.cur_split;
+        ctx.mmid.n_as     = n_as;
+        ctx.mmid.n_ids    = n_ids;
+        ctx.mmid.n_tokens = ids_n_tokens;
+        ctx.mmid.nb0      = ids->nb[0];
+        ctx.mmid.nb1      = ids->nb[1];
+    }
+    const char * ids_host = ctx.mmid.ids_host.data();
+    const int64_t t_mm1 = mmid_timing ? ggml_time_us() : 0;
+
+    mmid_run_host(ctx, dst, ids_host, ids_cached, mmid_timing, t_mm0, t_mm1);
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
