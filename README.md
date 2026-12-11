@@ -35,8 +35,9 @@ Flash attention on (`-fa on`):
 | pp2048 | 29.1 | 2331 MiB | 9724 MiB |
 | pp2048 -ub 2048 | 30.5 | 3052 MiB | 10445 MiB |
 
-The MMID cleanups after this build are performance-neutral: pp512 FA off
-measured 33.0 t/s after them.
+The MMID cleanups and the later Inkling 2 fusions (relative-bias, short conv,
+NVFP4 F16) after this build are performance-neutral: pp512 FA off measured
+33.0 t/s after them, within the 0.5 t/s spread of the table's 33.1.
 
 `-fa auto` is the default and now enables FA for this model. The model folds
 its relative-position bias into a per-head F16 mask, which the SYCL TILE and

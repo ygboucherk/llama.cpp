@@ -1,13 +1,14 @@
-# Inkling 2 on the SYCL backend (historical)
+# Inkling 2 on the SYCL backend
 
 This note records the SYCL work for Inkling 2 on the Alder Lake GT2 iGPU
-(Iris Xe, 80 EU). It covers the fused glue kernels, why an F16 build is not
-faster on this part, and the failed expert MMID experiments.
+(Iris Xe, 80 EU). The fused chains and the SIMT grouped prototype are current;
+the earlier per-group MoE cache and the pre-ring measurements are historical.
 
-> Historical note. This records the earlier per-group MoE cache and the
-> pre-FA/pre-ring measurements. That cache and its controls
-> (`--moe-cache-mib`, `LLAMA_MOE_CACHE_*`) were removed; the current path is
-> the unified whole-layer ring in `inkling2-streaming.md`.
+> Historical sections. "Failed expert MMID experiments" and "Streaming the
+> experts from disk" predate the whole-layer ring. The per-group MoE cache and
+> its controls (`--moe-cache-mib`, `LLAMA_MOE_CACHE_*`) were removed; the
+> current streaming path is `inkling2-streaming.md`. The fused chains and the
+> SIMT section are current.
 
 ## Fused Inkling 2 chains
 
@@ -15,17 +16,92 @@ faster on this part, and the failed expert MMID experiments.
 that the CPU backend fuses in `ggml-cpu/inkling2.cpp` and the CUDA backend
 fuses in `ggml-cuda/inkling2.cu`.
 
-Implemented:
+Fusions:
 
 - `MIX`: `RMS_NORM CONCAT TRANSPOSE CONT REPEAT MUL_MAT SOFT_MAX MUL_MAT`
 - `RELBIAS`: `MUL_MAT [SUB] PERMUTE CONT GET_ROWS RESHAPE PERMUTE CONT [ADD] [CPY]`; the padded bias table is projected and gathered in the kernel, only the gathered bias is written
 - `CONV`: `CONCAT [VIEW] CPY SSM_CONV RESHAPE [dynamic taps] ADD SCALE [ADD]`; the history concat is elided, the residual and scale run in the conv, and the conv state is written directly
-- `CTRL_NORM`: `RMS_NORM RMS_NORM CONCAT`
 - `CTRL_TAIL`: `TANH MUL SUB TANH MUL ADD`
 
-The MMID activation copy was also fixed: the contiguous buffer row stride is
-`sizeof(float)*ne10`, not the original tensor stride `nb11`. Without that fix,
-current-source SYCL aborted on `GGML_ASSERT(nb11 == sizeof(float)*ne10)`.
+The `CTRL_NORM` matcher (`RMS_NORM RMS_NORM CONCAT`) is present but unused: the
+controller does two separate down matmuls and the model does not emit this chain.
+
+## SIMT grouped GEMM prototype (kept, env-gated)
+
+`ggml/src/ggml-sycl/fused-gemm.cpp` now has a non-XMX grouped GEMM: a 128x32
+SIMT tile that reuses the device schedule, the packed F16 B, the `fg_stage_a`
+A-stage and the dst row map. It is enabled with `GGML_SYCL_MMID_SIMT=1` and is
+off by default.
+
+The dot uses `half2` FMA (two columns per instruction), accumulates 8 K values
+in half2, then widens to F32. It is correct: the 16-token France prefix matches,
+and PPL is `4.5126` versus `4.5033` for the per-expert library GEMM.
+
+It is now close to the library GEMM, measured back to back:
+
+| pp512, `-r 1` | SIMT | library GEMM |
+|---|---:|---:|
+| `-fa off` | 31.5 t/s | 32.0 |
+| `-fa on` | 27.5 t/s | 29.6 |
+
+The 128x32 tile was the step that mattered. The evolution:
+
+| variant | `-fa off` |
+|---|---:|
+| 32x32, F32 dot | 19.5 |
+| 32x32, half2 dot | 21.2 |
+| 128x32, half2 dot | 31.5 |
+
+The half2 dot alone bought ~8% because the 32x32 tile spent most of each K step
+staging A and B and waiting at two work-group barriers. The 128x32 tile
+quadruples the compute per barrier and amortizes the staging, which is where
+the rest came from.
+
+Double buffering was tried next: stage the next K step into a second local
+buffer and remove one barrier. It regressed (pp512 30.4 vs 31.5 t/s on FA off).
+The extra local buffer halves the work-groups resident per EU, and the staging
+is still serial in the same threads, so the saved barrier does not pay for the
+lost occupancy.
+
+The remaining lever is the vectorized B load / prefetch (issue the next B load
+into registers or a small staging area without doubling the A buffer). The
+FA-on gap (~7%) is larger than the FA-off gap (~1.5%) and needs a separate look.
+The prototype is kept as the reference for those, not as a default path.
+
+## Why the F16 build was slower pre-ring
+
+Historical: this was measured with the experts on the GPU (`-ncmoe 99`),
+before the whole-layer ring. The current build is `GGML_SYCL_F16=ON`; the
+library F16 route is the default, and the NVFP4 downs use it too.
+
+The Alder Lake GT2 iGPU has no XMX matrix engines. In
+`ggml-sycl/fused-gemm.hpp` the ADL target is assigned `FG_AOT_SG 0`. As a
+result `fg_device_combos()` returns 0 and the XMX dequant-GEMM path is never
+used for the quantized expert weights.
+
+Building with `GGML_SYCL_F16=ON` changes the default dynamic precision to F16,
+but without XMX the fallback library GEMM only adds conversion work. Measured
+at the time:
+
+| build | `pp1024`, `-ngl 99 -ncmoe 99` |
+|---|---:|
+| `GGML_SYCL_F16=OFF` | 26.44 t/s |
+| `GGML_SYCL_F16=ON` | 19.34 t/s |
+
+For that configuration the F16 build was kept off.
+
+`ggml_sycl_supports_mmq()` is also hard-coded to false because of accuracy
+issues. The MoE MMVQ kernels that support IQ1_S/IQ2_XXS/Q2_0 are decode paths
+only (`ne12 == 1`), so they do not cover prefill.
+
+## Historical pp1024 measurements (per-group cache)
+
+Historical: these numbers are from the earlier per-group MoE cache, not the
+current whole-layer ring.
+
+The MMID activation copy fix belongs here too: the contiguous buffer row stride
+is `sizeof(float)*ne10`, not the original tensor stride `nb11`. Without that
+fix, current-source SYCL aborted on `GGML_ASSERT(nb11 == sizeof(float)*ne10)`.
 
 Measured on `pp1024`, `-fa on`, warmed page cache:
 
@@ -36,29 +112,8 @@ Measured on `pp1024`, `-fa on`, warmed page cache:
 | GPU attention + CPU MoE, with fusions | 26.44 |
 | CPU build | ~31.5 |
 
-The GPU path is still slower than the CPU build, but it is now usable when the
-CPU is busy.
-
-## Why F16 does not help on ADL GT2
-
-The Alder Lake GT2 iGPU has no XMX matrix engines. In
-`ggml-sycl/fused-gemm.hpp` the ADL target is assigned `FG_AOT_SG 0`. As a
-result `fg_device_combos()` returns 0 and the XMX dequant-GEMM path is never
-used for the quantized expert weights.
-
-Building with `GGML_SYCL_F16=ON` changes the default dynamic precision to F16,
-but without XMX the fallback library GEMM only adds conversion work. Measured:
-
-| build | `pp1024`, `-ngl 99 -ncmoe 99` |
-|---|---:|
-| `GGML_SYCL_F16=OFF` | 26.44 t/s |
-| `GGML_SYCL_F16=ON` | 19.34 t/s |
-
-The F16 build is kept off.
-
-`ggml_sycl_supports_mmq()` is also hard-coded to false because of accuracy
-issues. The MoE MMVQ kernels that support IQ1_S/IQ2_XXS/Q2_0 are decode paths
-only (`ne12 == 1`), so they do not cover prefill.
+At the time the GPU path was still slower than the CPU build, but it was usable
+when the CPU was busy.
 
 ## Failed expert MMID experiments
 
@@ -115,7 +170,7 @@ count remains high. A 16x16 column tile was also tried and hung the GPU queue
 on this part, likely from register and local-memory pressure; keep the column
 tile at 8.
 
-### Best GPU configuration on ADL
+### Best GPU configuration on ADL (historical)
 
 The fastest hybrid found at the time of this note was:
 
@@ -147,52 +202,12 @@ The 40 t/s target is not reached. The hybrid is now limited by the CPU MoE
 experts, while putting the experts on the GPU is slower because the iGPU has
 no XMX and the library fallback dequantizes each expert before the GEMM.
 
-### 4. SIMT grouped GEMM prototype (kept, env-gated)
+## Next steps at the time (historical)
 
-`ggml/src/ggml-sycl/fused-gemm.cpp` now has a non-XMX grouped GEMM: a 128x32
-SIMT tile that reuses the device schedule, the packed F16 B, the `fg_stage_a`
-A-stage and the dst row map. It is enabled with `GGML_SYCL_MMID_SIMT=1` and is
-off by default.
-
-The dot uses `half2` FMA (two columns per instruction), accumulates 8 K values
-in half2, then widens to F32. It is correct: the 16-token France prefix matches,
-and PPL is `4.5126` versus `4.5033` for the per-expert library GEMM.
-
-It is now close to the library GEMM, measured back to back:
-
-| pp512, `-r 1` | SIMT | library GEMM |
-|---|---:|---:|
-| `-fa off` | 31.5 t/s | 32.0 |
-| `-fa on` | 27.5 t/s | 29.6 |
-
-The 128x32 tile was the step that mattered. The evolution:
-
-| variant | `-fa off` |
-|---|---:|
-| 32x32, F32 dot | 19.5 |
-| 32x32, half2 dot | 21.2 |
-| 128x32, half2 dot | 31.5 |
-
-The half2 dot alone bought ~8% because the 32x32 tile spent most of each K step
-staging A and B and waiting at two work-group barriers. The 128x32 tile
-quadruples the compute per barrier and amortizes the staging, which is where
-the rest came from.
-
-Double buffering was tried next: stage the next K step into a second local
-buffer and remove one barrier. It regressed (pp512 30.4 vs 31.5 t/s on FA off).
-The extra local buffer halves the work-groups resident per EU, and the staging
-is still serial in the same threads, so the saved barrier does not pay for the
-lost occupancy.
-
-The remaining lever is the vectorized B load / prefetch (issue the next B load
-into registers or a small staging area without doubling the A buffer). The
-FA-on gap (~7%) is larger than the FA-off gap (~1.5%) and needs a separate look.
-The prototype is kept as the reference for those, not as a default path.
-
-## Next steps
-
-- Add a device-side expert schedule so the host does not launch one kernel per
-  expert. The 2D dp4a path that was meant to cover this was removed.
+The device-side expert schedule this section asked for now exists
+(`ggml_sycl_build_mmid_schedule`) and the SIMT grouped prototype uses it. The
+remaining GPU expert work is the fused A-stage / dot, not the schedule. The 2D
+dp4a path was removed.
 
 ## Streaming the experts from disk
 

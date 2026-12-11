@@ -132,6 +132,7 @@ GGML_SYCL_MMVQ_IQ_TILED=1    tiled IQ1_S/Q2_0 dense prefill
 GGML_SYCL_MMVQ_IQ_TILED_MAX_N=16  tiled path only up to this many columns
 GGML_SYCL_XMX_GATHER_TYPES=<mask>  Q2_0/NVFP4 grouped GEMM opt-in (bits 15/16, default off)
 GGML_SYCL_MMID_CHECK=1       compare grouped and per-expert MMID outputs
+GGML_SYCL_MMID_SIMT=1        SIMT grouped expert GEMM prototype (slower, see inkling2-sycl.md)
 -fa on                       force flash attention (row lists are gathered)
 ```
 
@@ -147,8 +148,11 @@ The Q2_0/NVFP4 grouped GEMM is F32-activation only. Q8_0 expert activations
 (`GGML_PREC_Q8`) are dequantized to F32 first. The dequant is gated on the
 grouped support, so it only runs when the grouped path is available. On an XMX
 device the down experts can then use the grouped path; on the Iris Xe the XMX
-combos are 0x0, so the grouped path is not selected and the per-expert fallback
-runs. The Q2_0/NVFP4 gather bits stay off by default; with them on, a wrong
+combos are 0x0, so the grouped path is not selected by default and the
+per-expert library fallback runs. That fallback now uses the F16 route for the NVFP4 downs (the
+dequant is exact); the grouped XMX path still uses F32 activations because its
+A-stage takes F32, while the library fallback can use the F16 route. The
+Q2_0/NVFP4 gather bits stay off by default; with them on, a wrong
 plain Q2_0 x Q8_0 path is selected.
 
 ## Prefetch depth
@@ -294,6 +298,8 @@ The gate/up and down expert matmuls of one layer use the same router ids, so the
 SYCL backend reads the ids back and counts the routed rows once per layer use,
 not twice. The schedule (ids copy, expert counts and offsets, routed rows and a
 skipped flag, grouped tile schedule) lives in `ggml_sycl_mmid_schedule`.
+This is the default host path; `GGML_SYCL_MMID_SIMT=1` uses the device-side
+schedule instead (see `inkling2-sycl.md`).
 
 The schedule is valid only for the split it was built in: a later split can
 reuse the same tensor address, so `matches()` requires the same split uid, ids
@@ -463,8 +469,9 @@ Consequences:
 - The direct fill uses one synchronous `pread` stream per fill thread; the drive
   still has headroom, so a deeper queue (io_uring, or more fill threads) may
   help.
-- Improve the GPU expert GEMM for Q8_0/int8 and add a device-side expert
-  schedule.
+- Improve the GPU expert GEMM for Q8_0/int8. The device-side expert schedule
+  exists and the SIMT grouped tile is at parity (32.0 vs 32.4 t/s at pp512, FA
+  off); the remaining work is the fused A-stage / dot, not the schedule.
 - Add a `test-backend-ops` case for non-contiguous q8_0 `MUL_MAT_ID` on Vulkan.
 
 ## Related documentation

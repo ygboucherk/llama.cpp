@@ -165,12 +165,14 @@ Findings:
   constructed. The footprint and throughput of this configuration have not been
   re-measured.
 - Flash attention now gathers the K/V rows named by
-  `ggml_flash_attn_ext_rows`; `-fa on` works on the looped model. The automatic
-  probe still disables FA, and its speedup is not measured.
+  `ggml_flash_attn_ext_rows`; `-fa on` works on the looped model. The per-head
+  mask patch (`3f72fe2bb`) makes `-fa auto` enable FA for this model; the README
+  has the FA off/on speed and memory tables.
 - Q2_0 and NVFP4 have fused-GEMM A-stages, and Q8_0 B is dequantized to F32
   for the grouped path. The dequant is gated on the grouped support. This Iris
-  Xe has XMX combos 0x0, so the grouped path is not selected and the fallback
-  runs; an XMX device would use it.
+  Xe has XMX combos 0x0, so the grouped path is not selected by default and the
+  fallback runs; an XMX device would use it. `GGML_SYCL_MMID_SIMT=1` enables the
+  non-XMX SIMT grouped prototype (see `inkling2-sycl.md`).
 - `GGML_SYCL_MMID_CHECK=1` compares the grouped and per-expert outputs on the
   same bank data and logs the first divergence.
 
@@ -611,7 +613,7 @@ Decision rules:
 - if the bank does not fit, reduce the streamed set first, then D;
 - The ring stores raw bytes; the Q8_0 and F32 bank modes were removed with the per-group cache.
 
-## 8. Phasing
+## 8. Phasing (design-time)
 
 Phase 0: instrumentation and budget audit. No behavior change.
 
@@ -672,7 +674,7 @@ Phase 4: hard budget.
 - Windows and non-Linux page-cache policies.
 - Changing the GGUF format or the quantization of the model.
 
-## 11. Open questions
+## 11. Open questions (design-time)
 
 1. Does the ticket mechanism fire reliably for a 1-element host weight, or
    should the first implementation reuse the layer's slot map?
