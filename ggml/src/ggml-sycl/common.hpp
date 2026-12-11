@@ -555,13 +555,18 @@ struct ggml_sycl_mmid_schedule {
 // same tensor (q, rel and gate share inputs[0]), so converting it once and reusing
 // it across those matmuls saves the repeated f32 -> f16 passes. Cleared at the
 // start of each backend split; the buffers stay allocated for reuse.
+// The key is the tensor plus the source data pointer, not the tensor alone: one
+// tensor can be converted slice by slice (batch index or column split), and each
+// slice has its own bytes. The tensor keeps a recycled pool address from matching
+// a different activation.
 struct ggml_sycl_f16_cache {
     static constexpr int N = 4;
 
     struct entry {
-        const ggml_tensor * key   = nullptr;
-        sycl::half        * ptr   = nullptr;
-        size_t              cap   = 0; // in halves
+        const ggml_tensor * key  = nullptr;
+        const void        * data = nullptr;
+        sycl::half        * ptr  = nullptr;
+        size_t              cap  = 0; // in halves
         uint64_t            stamp = 0;
     };
 
@@ -570,15 +575,16 @@ struct ggml_sycl_f16_cache {
 
     void clear() {
         for (auto & x : e) {
-            x.key = nullptr;
+            x.key  = nullptr;
+            x.data = nullptr;
         }
     }
 
-    sycl::half * get(const ggml_tensor * key, size_t n, sycl::queue & q, bool & hit) {
+    sycl::half * get(const ggml_tensor * key, const void * data, size_t n, sycl::queue & q, bool & hit) {
         hit = false;
         int best = 0;
         for (int i = 0; i < N; ++i) {
-            if (e[i].key == key && e[i].cap >= n) {
+            if (e[i].key == key && e[i].data == data && e[i].cap >= n) {
                 e[i].stamp = ++stamp;
                 hit = true;
                 return e[i].ptr;
@@ -597,6 +603,7 @@ struct ggml_sycl_f16_cache {
             e[best].cap = n;
         }
         e[best].key   = key;
+        e[best].data  = data;
         e[best].stamp = ++stamp;
         return e[best].ptr;
     }
@@ -607,8 +614,9 @@ struct ggml_sycl_f16_cache {
                 ggml_sycl_free_device(x.ptr, q);
                 x.ptr = nullptr;
             }
-            x.key = nullptr;
-            x.cap = 0;
+            x.key  = nullptr;
+            x.data = nullptr;
+            x.cap  = 0;
         }
     }
 };

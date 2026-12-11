@@ -3372,11 +3372,13 @@ inline void ggml_sycl_op_mul_mat_sycl(
             const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src1->type, dst);
             GGML_ASSERT(to_fp16_sycl != nullptr);
             size_t ne = src1_ncols*ne10;
-            // the dense projections of a layer share their activation: convert once per split
+            // the dense projections of a layer share their activation: convert once per split.
+            // key on the tensor and src1_ddf_i: the same tensor is converted per batch slice
+            // and column chunk, and each slice starts at a different pointer
             const bool cache_ok = dst->op == GGML_OP_MUL_MAT && src1->type == GGML_TYPE_F32;
             bool cache_hit = false;
             if (cache_ok) {
-                src1_f16_ptr = ctx.f16_cache.get(src1, ne, *stream, cache_hit);
+                src1_f16_ptr = ctx.f16_cache.get(src1, src1_ddf_i, ne, *stream, cache_hit);
             } else {
                 src1_as_f16.alloc(ne);
                 src1_f16_ptr = src1_as_f16.get();

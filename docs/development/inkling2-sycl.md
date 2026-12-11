@@ -45,11 +45,15 @@ The traffic model behind the numbers is in `inkling2-traffic.md`.
 The dense projections of a layer read the same activation: `wq`, `attn_rel` and
 `wqkv_gate` all read `inputs[0]`, and on a SWA layer `wk`/`wv` read it too. The
 SYCL backend keeps a small `ggml_sycl_f16_cache` in the context (4 entries,
-LRU), keyed by the `src1` tensor. The first matmul converts the F32 activation
-to F16 once per split; the later matmuls with the same tensor reuse the buffer.
-It is cleared at the start of each split, and the buffers are freed in the
-context destructor. It is limited to `dst->op == GGML_OP_MUL_MAT` and
-`src1->type == F32`, so the per-expert `MUL_MAT_ID` loop is not cached.
+LRU), keyed by the tensor and the activation data pointer (the exact `src1`
+slice). The first matmul converts the F32 activation to F16 once per split; the
+later matmuls with the same slice reuse the buffer. The data pointer is in the
+key because one tensor is converted per batch slice and column chunk, and each
+slice starts at a different address; the tensor is in the key so a recycled pool
+address cannot match a different activation. It is cleared at the start of each
+split, and the buffers are freed in the context destructor. It is limited to
+`dst->op == GGML_OP_MUL_MAT` and `src1->type == F32`, so the per-expert
+`MUL_MAT_ID` loop is not cached.
 
 The NVFP4 expert downs ask for BF16 accumulation (`ggml_prec_set_acc`). The F16
 route's accumulator is F32, which is more precise, and the NVFP4 -> F16 dequant
