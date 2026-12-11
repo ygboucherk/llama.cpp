@@ -178,10 +178,16 @@ staging A and B and waiting at two work-group barriers. The 128x32 tile
 quadruples the compute per barrier and amortizes the staging, which is where
 the rest came from.
 
-The remaining levers are double buffering (prefetch the next K step, remove one
-barrier) and vectorized B loads. The FA-on gap (~7%) is larger than the FA-off
-gap (~1.5%) and needs a separate look. The prototype is kept as the reference
-for those, not as a default path.
+Double buffering was tried next: stage the next K step into a second local
+buffer and remove one barrier. It regressed (pp512 30.4 vs 31.5 t/s on FA off).
+The extra local buffer halves the work-groups resident per EU, and the staging
+is still serial in the same threads, so the saved barrier does not pay for the
+lost occupancy.
+
+The remaining lever is the vectorized B load / prefetch (issue the next B load
+into registers or a small staging area without doubling the A buffer). The
+FA-on gap (~7%) is larger than the FA-off gap (~1.5%) and needs a separate look.
+The prototype is kept as the reference for those, not as a default path.
 
 ## Next steps
 
