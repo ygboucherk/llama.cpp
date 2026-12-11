@@ -1675,6 +1675,12 @@ static bool fg_grouped_device_run_simt(ggml_type src0_type, bool reordered, cons
     });
 }
 
+// opt-in prototype, see docs/development/inkling2-sycl.md
+static bool fg_simt_enabled() {
+    static const bool enabled = getenv("GGML_SYCL_MMID_SIMT") != nullptr;
+    return enabled;
+}
+
 bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool reordered, int32_t src1_prec,
                                                       int64_t n_as, int64_t n_ids, int64_t n_tokens,
                                                       int64_t M, int64_t K, dpct::queue_ptr stream) {
@@ -1704,9 +1710,7 @@ bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool r
         combo = fg_esimd_remap(stream, fg_pick_combo(stream, GGML_TYPE_F32, src1_prec), src0_type, reordered);
     }
     if (combo < 0) {
-        // opt-in prototype, see docs/development/inkling2-sycl.md
-        static const bool simt = getenv("GGML_SYCL_MMID_SIMT") != nullptr;
-        return simt;
+        return fg_simt_enabled();
     }
     // the device schedule is built for GGML_SYCL_FG_BN-wide tiles, see fg_grouped_device_run()
     bool bn_ok = false;
@@ -1730,9 +1734,7 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
         combo = fg_esimd_remap(stream, fg_pick_combo(stream, GGML_TYPE_F32, src1_prec), src0_type, reordered);
     }
     if (combo < 0) {
-        // opt-in prototype, see docs/development/inkling2-sycl.md
-        static const bool simt = getenv("GGML_SYCL_MMID_SIMT") != nullptr;
-        if (simt) {
+        if (fg_simt_enabled()) {
             return fg_grouped_device_run_simt(src0_type, reordered, src0_base, expert_stride, src1, dst,
                 ids_dev, ids_token_stride, n_as, n_ids, n_tokens, M, K, pool, stream);
         }

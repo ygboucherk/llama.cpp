@@ -5207,6 +5207,15 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     }
 }
 
+// the grouped GEMM reads the reordered layout faster, and the first decode step installs it
+// anyway: install it here already, so prefill does not depend on whether a decode ran before
+static void opt_for_reorder_grouped(ggml_backend_sycl_context * ctx, const ggml_tensor * src0) {
+    if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+        ggml_sycl_xmx_gather_type_enabled(src0->type)) {
+        opt_for_reorder_id(ctx, src0);
+    }
+}
+
 
 static bool can_use_dequantize_mul_mat_vec(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     // The F16/BF16 qk=1 kernel iterates with stride 2*DMMV_X, requiring ne[0] to be
@@ -6192,10 +6201,7 @@ void mmid_host_run::run_grouped() {
     wait_schedule();
     // the grouped GEMM reads the reorder (SoA) layout faster, and the first decode step installs it
     // anyway: install it here already, so prefill does not depend on whether a decode ran before
-    if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
-        ggml_sycl_xmx_gather_type_enabled(src0->type)) {
-        opt_for_reorder_id(&ctx, src0);
-    }
+    opt_for_reorder_grouped(&ctx, src0);
     const bool src0_reordered =
         src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
     grouped = ggml_sycl_grouped_dequant_gemm(src0->type, src0_reordered, src0_original, nb02,
@@ -6370,10 +6376,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         opt_for_reorder_id(&ctx, src0);
     }
 
-    if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
-        ggml_sycl_xmx_gather_type_enabled(src0->type)) {
-        opt_for_reorder_id(&ctx, src0);
-    }
+    opt_for_reorder_grouped(&ctx, src0);
     if (mmid_try_device_sched(ctx, dst)) {
         return;
     }

@@ -228,6 +228,24 @@ static size_t inkling2_view_offset(const ggml_tensor * view) {
     return off;
 }
 
+// if nodes[idx] is ADD(scale, residual) or ADD(residual, scale), return the residual
+static const ggml_tensor * inkling2_add_residual(const ggml_cgraph * cgraph, int idx,
+                                                 const ggml_tensor * scale, int & out) {
+    if (idx >= cgraph->n_nodes || cgraph->nodes[idx]->op != GGML_OP_ADD) {
+        return nullptr;
+    }
+    const ggml_tensor * add = cgraph->nodes[idx];
+    if (add->src[0] == scale) {
+        out = idx;
+        return add->src[1];
+    }
+    if (add->src[1] == scale) {
+        out = idx;
+        return add->src[0];
+    }
+    return nullptr;
+}
+
 static bool inkling2_match_conv(const ggml_cgraph * cgraph, int i, ggml_sycl_inkling2_args & args) {
     // CONCAT [VIEW] CPY SSM_CONV RESHAPE (ADD SCALE | taps... ADD SCALE) [ADD]
     if (i + 5 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_CONCAT) {
@@ -293,16 +311,7 @@ static bool inkling2_match_conv(const ggml_cgraph * cgraph, int i, ggml_sycl_ink
         }
         out = j + 4;
         scale_idx = j + 4;
-        if (j + 5 < cgraph->n_nodes && cgraph->nodes[j + 5]->op == GGML_OP_ADD) {
-            const ggml_tensor * r = cgraph->nodes[j + 5];
-            if (r->src[0] == scale) {
-                residual = r->src[1];
-                out = j + 5;
-            } else if (r->src[1] == scale) {
-                residual = r->src[0];
-                out = j + 5;
-            }
-        }
+        residual = inkling2_add_residual(cgraph, j + 5, scale, out);
     } else if (cgraph->nodes[j + 3]->op == GGML_OP_VIEW) {
         const int64_t nc  = w->ne[0];
         const int64_t nch = res->ne[0];
@@ -399,16 +408,7 @@ static bool inkling2_match_conv(const ggml_cgraph * cgraph, int i, ggml_sycl_ink
         out = idx;
         ++idx;
 
-        if (idx < cgraph->n_nodes && cgraph->nodes[idx]->op == GGML_OP_ADD) {
-            const ggml_tensor * r = cgraph->nodes[idx];
-            if (r->src[0] == scale) {
-                residual = r->src[1];
-                out = idx;
-            } else if (r->src[1] == scale) {
-                residual = r->src[0];
-                out = idx;
-            }
-        }
+        residual = inkling2_add_residual(cgraph, idx, scale, out);
         concat_uses = 2 + nc;
     } else {
         return false;
@@ -455,6 +455,9 @@ static bool inkling2_match_conv(const ggml_cgraph * cgraph, int i, ggml_sycl_ink
     args.type    = GGML_SYCL_INKLING2_CONV;
     args.n_nodes = out - i + 1;
     args.dst     = dst;
+    // the matcher already rejected dst vs past/w and a non-disjoint residual, so only
+    // the conv input and the dynamic taps remain
+    args.direct  = !inkling2_overlap(dst, cur) && (!dyn3 || !inkling2_overlap(dst, dyn3));
     args.src[0]  = past;
     args.src[1]  = cur;
     args.src[2]  = w;
@@ -719,31 +722,27 @@ static void inkling2_conv_kernel(sycl::queue * q, const float * past, const floa
                 dt = dynamic + (int64_t) tok*dyn_s2 + (int64_t) head*dyn_s1;
             }
 
+            auto tap = [&](int i0, int n) {
+                const int ti = t + i0;
+                const float x = ti < n_col
+                    ? past[(int64_t) s*past_s + (int64_t) c*past_c + ti]
+                    : cur[(int64_t) s*cur_s + (int64_t) (ti - n_col)*cur_t + c];
+                float wv = w[(int64_t) c*w_c + i0];
+                if constexpr (has_dynamic) {
+                    wv += dt[n - 1 - i0];
+                }
+                return x*wv;
+            };
+
             float sum = 0.0f;
             if constexpr (NC > 0) {
                 #pragma unroll
                 for (int i0 = 0; i0 < NC; ++i0) {
-                    const int ti = t + i0;
-                    const float x = ti < n_col
-                        ? past[(int64_t) s*past_s + (int64_t) c*past_c + ti]
-                        : cur[(int64_t) s*cur_s + (int64_t) (ti - n_col)*cur_t + c];
-                    float wv = w[(int64_t) c*w_c + i0];
-                    if constexpr (has_dynamic) {
-                        wv += dt[NC - 1 - i0];
-                    }
-                    sum += x*wv;
+                    sum += tap(i0, NC);
                 }
             } else {
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    const int ti = t + i0;
-                    const float x = ti < n_col
-                        ? past[(int64_t) s*past_s + (int64_t) c*past_c + ti]
-                        : cur[(int64_t) s*cur_s + (int64_t) (ti - n_col)*cur_t + c];
-                    float wv = w[(int64_t) c*w_c + i0];
-                    if constexpr (has_dynamic) {
-                        wv += dt[nc - 1 - i0];
-                    }
-                    sum += x*wv;
+                    sum += tap(i0, nc);
                 }
             }
 
@@ -934,30 +933,23 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
             inkling2_relbias_kernel<TM, TD, HM, HS>(q, td, cd, sd, pd, (const TM *) md, (TD *) args.dst->data, \
                 n_kv, n_rows, n_tok, n_head, n_rel, tab_s1, cur_s1, cur_s2, pos_s1, sink_s1, sink_s2, mask_s1)
 
-            if (mask && mask->type == GGML_TYPE_F16) {
-                if (args.dst->type == GGML_TYPE_F16) {
-                    if (sink) { INKLING2_RELBIAS_LAUNCH(sycl::half, sycl::half, true,  true); }
-                    else      { INKLING2_RELBIAS_LAUNCH(sycl::half, sycl::half, true,  false); }
-                } else {
-                    if (sink) { INKLING2_RELBIAS_LAUNCH(sycl::half, float,       true,  true); }
-                    else      { INKLING2_RELBIAS_LAUNCH(sycl::half, float,       true,  false); }
-                }
-            } else if (mask) {
-                if (args.dst->type == GGML_TYPE_F16) {
-                    if (sink) { INKLING2_RELBIAS_LAUNCH(float, sycl::half, true,  true); }
-                    else      { INKLING2_RELBIAS_LAUNCH(float, sycl::half, true,  false); }
-                } else {
-                    if (sink) { INKLING2_RELBIAS_LAUNCH(float, float,       true,  true); }
-                    else      { INKLING2_RELBIAS_LAUNCH(float, float,       true,  false); }
-                }
-            } else {
-                if (args.dst->type == GGML_TYPE_F16) {
-                    if (sink) { INKLING2_RELBIAS_LAUNCH(float, sycl::half, false, true); }
-                    else      { INKLING2_RELBIAS_LAUNCH(float, sycl::half, false, false); }
-                } else {
-                    if (sink) { INKLING2_RELBIAS_LAUNCH(float, float,       false, true); }
-                    else      { INKLING2_RELBIAS_LAUNCH(float, float,       false, false); }
-                }
+            // mask kind (none/float/half) x dst (float/half) x sink
+            const int mask_kind = mask ? (mask->type == GGML_TYPE_F16 ? 2 : 1) : 0;
+            const int key = (mask_kind << 2) | ((args.dst->type == GGML_TYPE_F16) << 1) | (sink != nullptr);
+            switch (key) {
+                case 0:  INKLING2_RELBIAS_LAUNCH(float,       float,       false, false); break;
+                case 1:  INKLING2_RELBIAS_LAUNCH(float,       float,       false, true);  break;
+                case 2:  INKLING2_RELBIAS_LAUNCH(float,       sycl::half,  false, false); break;
+                case 3:  INKLING2_RELBIAS_LAUNCH(float,       sycl::half,  false, true);  break;
+                case 4:  INKLING2_RELBIAS_LAUNCH(float,       float,       true,  false); break;
+                case 5:  INKLING2_RELBIAS_LAUNCH(float,       float,       true,  true);  break;
+                case 6:  INKLING2_RELBIAS_LAUNCH(float,       sycl::half,  true,  false); break;
+                case 7:  INKLING2_RELBIAS_LAUNCH(float,       sycl::half,  true,  true);  break;
+                case 8:  INKLING2_RELBIAS_LAUNCH(sycl::half,  float,       true,  false); break;
+                case 9:  INKLING2_RELBIAS_LAUNCH(sycl::half,  float,       true,  true);  break;
+                case 10: INKLING2_RELBIAS_LAUNCH(sycl::half,  sycl::half,  true,  false); break;
+                case 11: INKLING2_RELBIAS_LAUNCH(sycl::half,  sycl::half,  true,  true);  break;
+                default: GGML_ABORT("fatal error");
             }
 #undef INKLING2_RELBIAS_LAUNCH
         } break;
@@ -999,33 +991,30 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
             const int64_t dyn_s1 = dyn ? dyn->nb[1]/sizeof(float) : 0;
             const int64_t dyn_s2 = dyn ? dyn->nb[2]/sizeof(float) : 0;
 
-            const bool direct = !inkling2_overlap(args.dst, cur) && !inkling2_overlap(args.dst, past) &&
-                                !inkling2_overlap(args.dst, w) && (!dyn || !inkling2_overlap(args.dst, dyn)) &&
-                                (!residual || inkling2_same_or_disjoint(args.dst, residual));
-            float * dd = (float *) (direct ? args.dst->data : res->data);
+            float * dd = (float *) (args.direct ? args.dst->data : res->data);
 
 #define INKLING2_CONV_LAUNCH(HR, NC, HD) \
             inkling2_conv_kernel<HR, NC, HD>(q, pd, cd, wd, rd, yd, d_per_head, dyn_s1, dyn_s2, dd, \
                 n_col, nc, nch, n_tok, n_seq, past_c, past_s, cur_t, cur_s, w_c, res_t, dst_t, scale)
 
-            if (dyn) {
-                if (residual) {
-                    if (nc == 4) { INKLING2_CONV_LAUNCH(true,  4, true); } else { INKLING2_CONV_LAUNCH(true,  0, true); }
-                } else {
-                    if (nc == 4) { INKLING2_CONV_LAUNCH(false, 4, true); } else { INKLING2_CONV_LAUNCH(false, 0, true); }
-                }
-            } else {
-                if (residual) {
-                    if (nc == 4) { INKLING2_CONV_LAUNCH(true,  4, false); } else { INKLING2_CONV_LAUNCH(true,  0, false); }
-                } else {
-                    if (nc == 4) { INKLING2_CONV_LAUNCH(false, 4, false); } else { INKLING2_CONV_LAUNCH(false, 0, false); }
-                }
+            // dynamic taps x residual x compile-time tap count
+            const int key = (dyn ? 4 : 0) | (residual ? 2 : 0) | (nc == 4 ? 1 : 0);
+            switch (key) {
+                case 0: INKLING2_CONV_LAUNCH(false, 0, false); break;
+                case 1: INKLING2_CONV_LAUNCH(false, 4, false); break;
+                case 2: INKLING2_CONV_LAUNCH(true,  0, false); break;
+                case 3: INKLING2_CONV_LAUNCH(true,  4, false); break;
+                case 4: INKLING2_CONV_LAUNCH(false, 0, true);  break;
+                case 5: INKLING2_CONV_LAUNCH(false, 4, true);  break;
+                case 6: INKLING2_CONV_LAUNCH(true,  0, true);  break;
+                case 7: INKLING2_CONV_LAUNCH(true,  4, true);  break;
+                default: GGML_ABORT("fatal error");
             }
 #undef INKLING2_CONV_LAUNCH
             inkling2_conv_state_kernel(q, pd, cd, ed, n_col, nch, n_tok, n_seq,
                 past_c, past_s, cur_t, cur_s, cell_s);
 
-            if (!direct && args.dst->data != res->data) {
+            if (!args.direct && args.dst->data != res->data) {
                 q->memcpy(args.dst->data, res->data, ggml_nbytes(args.dst));
             }
         } break;
