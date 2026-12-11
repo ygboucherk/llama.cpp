@@ -552,10 +552,11 @@ struct ggml_sycl_mmid_schedule {
 };
 
 
-// Shared f16 copy of a graph activation. The dense projections of a layer read the
+// Shared device copy of a graph activation. The dense projections of a layer read the
 // same tensor (q, rel and gate share inputs[0]), so converting it once and reusing
-// it across those matmuls saves the repeated f32 -> f16 passes. Cleared at the
-// start of each backend split; the buffers stay allocated for reuse.
+// it across those matmuls saves the repeated passes. The buffer is raw bytes: f16
+// today, q8_1 blocks for the integer path. Cleared at the start of each backend
+// split; the buffers stay allocated for reuse.
 // The key is the tensor plus the source data pointer, not the tensor alone: one
 // tensor can be converted slice by slice (batch index or column split), and each
 // slice has its own bytes. The tensor keeps a recycled pool address from matching
@@ -563,21 +564,21 @@ struct ggml_sycl_mmid_schedule {
 // A buffer that is too small for a new slice is retired instead of freed: an
 // earlier command may still read it. The retired buffers are freed in free_all(),
 // after the queue has drained.
-struct ggml_sycl_f16_cache {
+struct ggml_sycl_act_cache {
     static constexpr int N = 4;
 
     struct entry {
         const ggml_tensor * key  = nullptr;
         const void        * data = nullptr;
-        sycl::half        * ptr  = nullptr;
-        size_t              cap  = 0; // in halves
+        void              * ptr  = nullptr;
+        size_t              cap  = 0; // bytes
         uint64_t            stamp = 0;
     };
 
     entry    e[N];
     uint64_t stamp = 0;
 
-    std::vector<sycl::half *> retired;
+    std::vector<void *> retired;
 
     void clear() {
         for (auto & x : e) {
@@ -586,11 +587,11 @@ struct ggml_sycl_f16_cache {
         }
     }
 
-    sycl::half * get(const ggml_tensor * key, const void * data, size_t n, sycl::queue & q, bool & hit) {
+    void * get(const ggml_tensor * key, const void * data, size_t bytes, sycl::queue & q, bool & hit) {
         hit = false;
         int best = 0;
         for (int i = 0; i < N; ++i) {
-            if (e[i].key == key && e[i].data == data && e[i].cap >= n) {
+            if (e[i].key == key && e[i].data == data && e[i].cap >= bytes) {
                 e[i].stamp = ++stamp;
                 hit = true;
                 return e[i].ptr;
@@ -599,14 +600,14 @@ struct ggml_sycl_f16_cache {
                 best = i;
             }
         }
-        if (e[best].ptr && e[best].cap < n) {
+        if (e[best].ptr && e[best].cap < bytes) {
             retired.push_back(e[best].ptr);
             e[best].ptr = nullptr;
             e[best].cap = 0;
         }
         if (!e[best].ptr) {
-            e[best].ptr = (sycl::half *) ggml_sycl_malloc_device(n*sizeof(sycl::half), q);
-            e[best].cap = n;
+            e[best].ptr = ggml_sycl_malloc_device(bytes, q);
+            e[best].cap = bytes;
         }
         e[best].key   = key;
         e[best].data  = data;
@@ -616,7 +617,7 @@ struct ggml_sycl_f16_cache {
 
     void free_all(sycl::queue & q) {
         q.wait();
-        for (sycl::half * p : retired) {
+        for (void * p : retired) {
             ggml_sycl_free_device(p, q);
         }
         retired.clear();
@@ -647,7 +648,7 @@ struct ggml_backend_sycl_context {
 
     ~ggml_backend_sycl_context() {
         if (qptrs[device][0] != nullptr) {
-            f16_cache.free_all(*qptrs[device][0]);
+            act_cache.free_all(*qptrs[device][0]);
         }
     }
 
@@ -720,7 +721,7 @@ struct ggml_backend_sycl_context {
     ggml_sycl_mmid_schedule mmid;
 
     // shared f16 copy of the current split's activation
-    ggml_sycl_f16_cache f16_cache;
+    ggml_sycl_act_cache act_cache;
 
     static std::unique_ptr<ggml_sycl_pool> new_pool_for_device(queue_ptr qptr, int device);
 

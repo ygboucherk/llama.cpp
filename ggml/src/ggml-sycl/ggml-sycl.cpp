@@ -3378,7 +3378,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
             const bool cache_ok = dst->op == GGML_OP_MUL_MAT && src1->type == GGML_TYPE_F32;
             bool cache_hit = false;
             if (cache_ok) {
-                src1_f16_ptr = ctx.f16_cache.get(src1, src1_ddf_i, ne, *stream, cache_hit);
+                src1_f16_ptr = (sycl::half *) ctx.act_cache.get(src1, src1_ddf_i, ne*sizeof(sycl::half), *stream, cache_hit);
             } else {
                 src1_as_f16.alloc(ne);
                 src1_f16_ptr = src1_as_f16.get();
@@ -7146,7 +7146,7 @@ static void sycl_prof_add(const ggml_tensor * node, double us) {
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     sycl_ctx->mmid.begin_split(cgraph->uid);
-    sycl_ctx->f16_cache.clear();
+    sycl_ctx->act_cache.clear();
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         if (ggml_sycl_is_view_or_noop(node)) {
