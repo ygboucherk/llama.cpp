@@ -81,11 +81,12 @@ template <> struct fg_elem<mx::precision::tf32> {
     static pair make(float x, float y) { return pair(cvt(x), cvt(y)); }
 };
 
-// SIMT grouped expert GEMM prototype for devices without XMX. Correct, but slower
-// than the per-expert library GEMM on ADL (pp512 19.5 vs 33.5 t/s): the f16 operands
-// are widened to f32 for the FMA, so the tile runs at the f32 vector rate. Enable
-// with GGML_SYCL_MMID_SIMT=1. Kept as the reference for a fused A-stage,
-// f16-accumulate, or larger-tile variant.
+// SIMT grouped expert GEMM prototype for devices without XMX. Correct, and close
+// to the per-expert library GEMM on ADL (pp512 31.5 vs 32.0 t/s on FA off, 27.5 vs
+// 29.6 on FA on). The dot uses half2 FMA with an 8-value block and an f32 widen;
+// the 128x32 tile amortizes the A/B staging and the barriers. Enable with
+// GGML_SYCL_MMID_SIMT=1. The remaining levers are double buffering and vectorized
+// B loads.
 //
 // It reuses the device schedule, the packed B, the fg_stage_a A stage and the dst
 // row map; only the 32x32 compute tile is new.
@@ -1501,7 +1502,7 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
                          sycl::local_accessor<sycl::half, 1> tile_b,
                          const sycl::nd_item<2> & item, const ggml_sycl_grouped_gemm_rows & dst_rows) {
     using E = fg_elem<sycl::half>;
-    constexpr int ROWS = 32;
+    constexpr int ROWS = 128;
     constexpr int BN   = 32;
     constexpr int WG   = 256;
 
@@ -1511,9 +1512,9 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
     const size_t bpr   = K / fg_block_traits<block_q_t>::qk;
     constexpr int KPB  = fg_block_traits<block_q_t>::qk / FG_BK;
 
-    float     acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    const int r      = tid / 8;
-    const int c0     = (tid % 8) * 4;
+    float     acc[16] = {};
+    const int r       = tid / 2;
+    const int c0      = (tid % 2) * 16;
 
     for (int kb = 0; kb < nstep; ++kb) {
         if (tid < ROWS) {
@@ -1543,19 +1544,35 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
         }
         sycl::group_barrier(item.get_group());
 
-        for (int k = 0; k < FG_BK; ++k) {
-            const float a = (float) tile_a[r * FG_BK + k];
-            acc[0] += a * (float) tile_b[k * BN + c0 + 0];
-            acc[1] += a * (float) tile_b[k * BN + c0 + 1];
-            acc[2] += a * (float) tile_b[k * BN + c0 + 2];
-            acc[3] += a * (float) tile_b[k * BN + c0 + 3];
+        // f16 MACs: one half2 covers two columns, 8 K values per block, then widen to f32
+        for (int k0 = 0; k0 < FG_BK; k0 += 8) {
+            sycl::half2 l[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                l[j] = sycl::half2(0.0f, 0.0f);
+            }
+#pragma unroll
+            for (int k = k0; k < k0 + 8; ++k) {
+                const sycl::half  a  = tile_a[r * FG_BK + k];
+                const sycl::half2 a2(a, a);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const sycl::half2 b = *reinterpret_cast<const sycl::half2 *>(&tile_b[k * BN + c0 + 2 * j]);
+                    l[j] = sycl::fma(a2, b, l[j]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[2 * j]     += (float) l[j].x();
+                acc[2 * j + 1] += (float) l[j].y();
+            }
         }
         sycl::group_barrier(item.get_group());
     }
 
     const int m = m0 + r;
     if (m < M) {
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < 16; ++j) {
             const int n = n0 + c0 + j;
             if (n < n1) {
                 if (dst_rows.map) {
@@ -1577,7 +1594,7 @@ static void fg_simt_launch(const char * src0_dd, size_t expert_stride,
                            float * dst, int M, int Npad, int K, int64_t n_tiles, int64_t groups_m,
                            dpct::queue_ptr stream, ggml_sycl_grouped_gemm_rows dst_rows) {
     stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<sycl::half, 1> tile_a(32 * FG_BK, cgh);
+        sycl::local_accessor<sycl::half, 1> tile_a(128 * FG_BK, cgh);
         sycl::local_accessor<sycl::half, 1> tile_b(FG_BK * 32, cgh);
         cgh.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(n_tiles, groups_m * 256), sycl::range<2>(1, 256)),
@@ -1649,7 +1666,7 @@ static bool fg_grouped_device_run_simt(ggml_type src0_type, bool reordered, cons
     ggml_sycl_pool_alloc<sycl::half> packed(pool, (size_t) K * Npad);
     fg_simt_pack_b(src1, packed.get(), tiles.get(), Npad, (int) K, stream);
 
-    const int64_t groups_m = (M + 31) / 32;
+    const int64_t groups_m = (M + 127) / 128;
     return fg_visit_type(src0_type, reordered, [&](auto tag) {
         using T = decltype(tag);
         fg_simt_launch<typename T::type, T::reordered>((const char *) src0_base, expert_stride, tiles.get(),

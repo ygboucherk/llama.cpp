@@ -149,27 +149,39 @@ no XMX and the library fallback dequantizes each expert before the GEMM.
 
 ### 4. SIMT grouped GEMM prototype (kept, env-gated)
 
-`ggml/src/ggml-sycl/fused-gemm.cpp` now has a non-XMX grouped GEMM: a 32x32
+`ggml/src/ggml-sycl/fused-gemm.cpp` now has a non-XMX grouped GEMM: a 128x32
 SIMT tile that reuses the device schedule, the packed F16 B, the `fg_stage_a`
 A-stage and the dst row map. It is enabled with `GGML_SYCL_MMID_SIMT=1` and is
 off by default.
 
-It is correct: the 16-token France prefix matches, and PPL is `4.4619` versus
-`4.5033` for the per-expert library GEMM (the full F32 accumulator is slightly
-more accurate than the library F16 route).
+The dot uses `half2` FMA (two columns per instruction), accumulates 8 K values
+in half2, then widens to F32. It is correct: the 16-token France prefix matches,
+and PPL is `4.5126` versus `4.5033` for the per-expert library GEMM.
 
-It is not competitive:
+It is now close to the library GEMM, measured back to back:
 
 | pp512, `-r 1` | SIMT | library GEMM |
 |---|---:|---:|
-| `-fa off` | 19.54 t/s | ~33.5 |
-| `-fa on` | 18.55 t/s | ~30.7 |
+| `-fa off` | 31.5 t/s | 32.0 |
+| `-fa on` | 27.5 t/s | 29.6 |
 
-The tile widens the F16 operands to F32 for the FMA, so it runs at the F32
-vector rate rather than the F16 rate; the 32x32 tile also pays two work-group
-barriers per K step. The oneDNN F16 GEMM keeps the F16 pipeline and a better
-tile. The prototype is kept as the reference for a fused A-stage,
-F16-accumulate, or larger-tile variant, not as a default path.
+The 128x32 tile was the step that mattered. The evolution:
+
+| variant | `-fa off` |
+|---|---:|
+| 32x32, F32 dot | 19.5 |
+| 32x32, half2 dot | 21.2 |
+| 128x32, half2 dot | 31.5 |
+
+The half2 dot alone bought ~8% because the 32x32 tile spent most of each K step
+staging A and B and waiting at two work-group barriers. The 128x32 tile
+quadruples the compute per barrier and amortizes the staging, which is where
+the rest came from.
+
+The remaining levers are double buffering (prefetch the next K step, remove one
+barrier) and vectorized B loads. The FA-on gap (~7%) is larger than the FA-off
+gap (~1.5%) and needs a separate look. The prototype is kept as the reference
+for those, not as a default path.
 
 ## Next steps
 
