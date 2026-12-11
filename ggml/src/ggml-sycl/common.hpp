@@ -21,6 +21,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 #include "base.hpp"
 #include "dpct/helper.hpp"
@@ -559,6 +560,9 @@ struct ggml_sycl_mmid_schedule {
 // tensor can be converted slice by slice (batch index or column split), and each
 // slice has its own bytes. The tensor keeps a recycled pool address from matching
 // a different activation.
+// A buffer that is too small for a new slice is retired instead of freed: an
+// earlier command may still read it. The retired buffers are freed in free_all(),
+// after the queue has drained.
 struct ggml_sycl_f16_cache {
     static constexpr int N = 4;
 
@@ -572,6 +576,8 @@ struct ggml_sycl_f16_cache {
 
     entry    e[N];
     uint64_t stamp = 0;
+
+    std::vector<sycl::half *> retired;
 
     void clear() {
         for (auto & x : e) {
@@ -594,7 +600,7 @@ struct ggml_sycl_f16_cache {
             }
         }
         if (e[best].ptr && e[best].cap < n) {
-            ggml_sycl_free_device(e[best].ptr, q);
+            retired.push_back(e[best].ptr);
             e[best].ptr = nullptr;
             e[best].cap = 0;
         }
@@ -609,6 +615,11 @@ struct ggml_sycl_f16_cache {
     }
 
     void free_all(sycl::queue & q) {
+        q.wait();
+        for (sycl::half * p : retired) {
+            ggml_sycl_free_device(p, q);
+        }
+        retired.clear();
         for (auto & x : e) {
             if (x.ptr) {
                 ggml_sycl_free_device(x.ptr, q);

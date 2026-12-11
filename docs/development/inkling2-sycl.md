@@ -51,9 +51,10 @@ later matmuls with the same slice reuse the buffer. The data pointer is in the
 key because one tensor is converted per batch slice and column chunk, and each
 slice starts at a different address; the tensor is in the key so a recycled pool
 address cannot match a different activation. It is cleared at the start of each
-split, and the buffers are freed in the context destructor. It is limited to
-`dst->op == GGML_OP_MUL_MAT` and `src1->type == F32`, so the per-expert
-`MUL_MAT_ID` loop is not cached.
+split. A buffer that is too small for a later slice is retired and freed in the
+context destructor, after the queue drains, because a queued command may still
+read it. It is limited to `dst->op == GGML_OP_MUL_MAT` and `src1->type == F32`,
+so the per-expert `MUL_MAT_ID` loop is not cached.
 
 The NVFP4 expert downs ask for BF16 accumulation (`ggml_prec_set_acc`). The F16
 route's accumulator is F32, which is more precise, and the NVFP4 -> F16 dequant
