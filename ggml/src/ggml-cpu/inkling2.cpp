@@ -7,6 +7,7 @@
 
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
+#include "ggml-inkling2.h"
 #include "ops.h"
 #include "vec.h"
 
@@ -80,22 +81,14 @@ static inline float inkling2_dot(const float * a, const float * b, int64_t n) {
 // the SUB is the optional sink row.
 static bool inkling2_match_relbias(const struct ggml_cgraph * cgraph, int i, int & n_nodes,
                                    const struct ggml_tensor * & mask) {
-    static const enum ggml_op chain_sub[8] = { GGML_OP_MUL_MAT, GGML_OP_SUB, GGML_OP_PERMUTE, GGML_OP_CONT,
-                                              GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_CONT };
-    static const enum ggml_op chain_nosub[7] = { GGML_OP_MUL_MAT, GGML_OP_PERMUTE, GGML_OP_CONT,
-                                                GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_CONT };
-
     mask = nullptr;
 
-    const bool has_sub = i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SUB &&
-                         cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i];
-    const int  off     = has_sub ? 1 : 0;
-    const int  kq_b_idx = i + 6 + off;
-
-    if (kq_b_idx >= cgraph->n_nodes ||
-        !ggml_can_fuse_subgraph(cgraph, i, has_sub ? 8 : 7, has_sub ? chain_sub : chain_nosub, &kq_b_idx, 1)) {
+    int  kq_b_idx = 0;
+    bool has_sub  = false;
+    if (!ggml_inkling2::match_relbias_proj_chain(cgraph, i, kq_b_idx, has_sub)) {
         return false;
     }
+    const int off = has_sub ? 1 : 0;
 
     const struct ggml_tensor * proj  = cgraph->nodes[i + 0];
     const struct ggml_tensor * perm0 = cgraph->nodes[i + 1 + off];
@@ -772,10 +765,7 @@ static constexpr int INKLING2_MIX_MAX_STATES  = 5;
 static constexpr int INKLING2_MIX_MAX_QUERIES = 4;
 
 static bool inkling2_match_mix(const struct ggml_cgraph * cgraph, int i) {
-    const int out = i + 7;
-    if (!ggml_can_fuse_subgraph(cgraph, i, {
-                GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_TRANSPOSE, GGML_OP_CONT,
-                GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT }, { out })) {
+    if (!ggml_inkling2::match_mix_chain(cgraph, i)) {
         return false;
     }
 
@@ -1162,9 +1152,7 @@ static void inkling2_combine(const struct ggml_compute_params * params,
 
 // loop controller tail: out = (1 - tanh(forget))*cur + tanh(gain)*message
 static bool inkling2_match_ctrl_tail(const struct ggml_cgraph * cgraph, int i) {
-    const int out = i + 5;
-    if (!ggml_can_fuse_subgraph(cgraph, i, {
-                GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { out })) {
+    if (!ggml_inkling2::match_ctrl_tail_chain(cgraph, i)) {
         return false;
     }
 

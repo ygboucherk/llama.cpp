@@ -20,20 +20,43 @@ struct ggml_sycl_inkling2_args {
 
     ggml_tensor * dst = nullptr;
 
-    // src[] and node[] are positional; the meaning depends on type:
-    //   MIX:       src[0]=p, src[1]=x, src[2]=q
-    //              node[0]=norm, node[1]=softmax, node[2]=concat
-    //   RELBIAS:   src[0]=tab, src[1]=cur, src[2]=pos, src[3]=mask, src[4]=sub
-    //   CONV:      src[0]=past, src[1]=cur, src[2]=w, src[3]=cell, src[4]=residual
-    //              node[0]=scale, node[1]=res, node[2]=dyn3
-    //   CTRL_NORM: src[0]=a, src[1]=b
-    //              node[0]=norm_a, node[1]=norm_b
-    //   CTRL_TAIL: src[0]=f, src[1]=g, src[2]=x, src[3]=m
-    const ggml_tensor * src[5]  = {};
-    const ggml_tensor * node[6] = {};
+    // MIX
+    const ggml_tensor * mix_p       = nullptr;
+    const ggml_tensor * mix_x       = nullptr;
+    const ggml_tensor * mix_q       = nullptr;
+    const ggml_tensor * mix_norm    = nullptr;
+    const ggml_tensor * mix_softmax = nullptr;
+    const ggml_tensor * mix_concat  = nullptr;
 
-    // CONV: dst can be written directly; otherwise the kernel writes res and copies
-    bool direct = false;
+    // RELBIAS
+    const ggml_tensor * rel_tab  = nullptr;
+    const ggml_tensor * rel_cur  = nullptr;
+    const ggml_tensor * rel_pos  = nullptr;
+    const ggml_tensor * rel_mask = nullptr;
+    const ggml_tensor * rel_sub  = nullptr;
+
+    // CONV
+    const ggml_tensor * conv_past     = nullptr;
+    const ggml_tensor * conv_cur      = nullptr;
+    const ggml_tensor * conv_w        = nullptr;
+    const ggml_tensor * conv_cell     = nullptr;
+    const ggml_tensor * conv_residual = nullptr;
+    const ggml_tensor * conv_scale    = nullptr;
+    const ggml_tensor * conv_res      = nullptr;
+    const ggml_tensor * conv_dyn3     = nullptr;
+    bool                conv_direct   = false;
+
+    // CTRL_NORM
+    const ggml_tensor * cn_a      = nullptr;
+    const ggml_tensor * cn_b      = nullptr;
+    const ggml_tensor * cn_norm_a = nullptr;
+    const ggml_tensor * cn_norm_b = nullptr;
+
+    // CTRL_TAIL
+    const ggml_tensor * ct_f = nullptr;
+    const ggml_tensor * ct_g = nullptr;
+    const ggml_tensor * ct_x = nullptr;
+    const ggml_tensor * ct_m = nullptr;
 };
 
 bool ggml_sycl_inkling2_match(const ggml_cgraph * cgraph, int i, ggml_sycl_inkling2_args & args);

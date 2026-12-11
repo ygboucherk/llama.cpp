@@ -2,6 +2,7 @@
 #include "convert.cuh"
 #include "mmvf.cuh"
 #include "../ggml-impl.h"
+#include "../ggml-inkling2.h"
 
 #include <algorithm>
 
@@ -1268,10 +1269,7 @@ static bool inkling2_vec4(const void * ptr, std::initializer_list<int64_t> strid
 }
 
 static bool inkling2_match_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_inkling2_args & args) {
-    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_TRANSPOSE, GGML_OP_CONT,
-                GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT }, { i + 7 }) ||
-            !ggml_check_edges(cgraph, i, { {1, 1, 0}, {2, 0, 1}, {3, 0, 2}, {5, 0, 1}, {5, 1, 4}, {6, 0, 5}, {7, 0, 3},
-                {7, 1, 6} })) {
+    if (!ggml_inkling2::match_mix_chain(cgraph, i)) {
         return false;
     }
 
@@ -1756,8 +1754,7 @@ static __global__ void inkling2_ctrl_tail_f32(const float * f_ptr, const float *
 }
 
 static bool inkling2_match_ctrl_norm(const ggml_cgraph * cgraph, int i, ggml_cuda_inkling2_args & args) {
-    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_RMS_NORM, GGML_OP_CONCAT }, { i + 2 }) ||
-            !ggml_check_edges(cgraph, i, { {2, 0, 0}, {2, 1, 1} })) {
+    if (!ggml_inkling2::match_ctrl_norm_chain(cgraph, i)) {
         return false;
     }
 
@@ -1803,9 +1800,7 @@ static void inkling2_ctrl_norm(ggml_backend_cuda_context & ctx, const ggml_cuda_
 
 static bool inkling2_match_ctrl_tail(const ggml_cgraph * cgraph, int i, ggml_cuda_inkling2_args & args) {
     // TANH(f) MUL(., x) SUB(x, .) TANH(g) MUL(., m) ADD
-    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL,
-                GGML_OP_ADD }, { i + 5 }) ||
-            !ggml_check_edges(cgraph, i, { {1, 0, 0}, {2, 1, 1}, {4, 0, 3}, {5, 0, 2}, {5, 1, 4} })) {
+    if (!ggml_inkling2::match_ctrl_tail_chain(cgraph, i)) {
         return false;
     }
 

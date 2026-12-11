@@ -1,6 +1,7 @@
 #include "inkling2.hpp"
 
 #include "ggml-impl.h"
+#include "ggml-inkling2.h"
 
 #include <algorithm>
 
@@ -43,10 +44,7 @@ static bool inkling2_permute_axes(const ggml_tensor * t, int a0, int a1, int a2,
 }
 
 static bool inkling2_match_mix(const ggml_cgraph * cgraph, int i, ggml_sycl_inkling2_args & args) {
-    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_TRANSPOSE, GGML_OP_CONT,
-                GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT }, { i + 7 }) ||
-            !ggml_check_edges(cgraph, i, { {1, 1, 0}, {2, 0, 1}, {3, 0, 2}, {5, 0, 1}, {5, 1, 4}, {6, 0, 5}, {7, 0, 3},
-                {7, 1, 6} })) {
+    if (!ggml_inkling2::match_mix_chain(cgraph, i)) {
         return false;
     }
 
@@ -83,34 +81,26 @@ static bool inkling2_match_mix(const ggml_cgraph * cgraph, int i, ggml_sycl_inkl
         return false;
     }
 
-    args.type    = GGML_SYCL_INKLING2_MIX;
-    args.n_nodes = 8;
-    args.dst     = dst;
-    args.src[0]  = p;
-    args.src[1]  = x;
-    args.src[2]  = q;
-    args.node[0] = norm;
-    args.node[1] = softmax;
-    args.node[2] = concat;
+    args.type        = GGML_SYCL_INKLING2_MIX;
+    args.n_nodes     = 8;
+    args.dst         = dst;
+    args.mix_p       = p;
+    args.mix_x       = x;
+    args.mix_q       = q;
+    args.mix_norm    = norm;
+    args.mix_softmax = softmax;
+    args.mix_concat  = concat;
     return true;
 }
 
 static bool inkling2_match_relbias(const ggml_cgraph * cgraph, int i, ggml_sycl_inkling2_args & args) {
     // MUL_MAT [SUB] PERMUTE CONT GET_ROWS RESHAPE PERMUTE CONT [CPY mask->F32] ADD [CPY -> F16]
-    static const ggml_op chain_sub[8] = { GGML_OP_MUL_MAT, GGML_OP_SUB, GGML_OP_PERMUTE, GGML_OP_CONT,
-                                          GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_CONT };
-    static const ggml_op chain_nosub[7] = { GGML_OP_MUL_MAT, GGML_OP_PERMUTE, GGML_OP_CONT,
-                                            GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_CONT };
-
-    const bool has_sub = i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SUB &&
-                         cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i];
-    const int off = has_sub ? 1 : 0;
-    const int kq_b_idx = i + 6 + off;
-
-    if (kq_b_idx >= cgraph->n_nodes ||
-        !ggml_can_fuse_subgraph(cgraph, i, has_sub ? 8 : 7, has_sub ? chain_sub : chain_nosub, &kq_b_idx, 1)) {
+    int  kq_b_idx = 0;
+    bool has_sub  = false;
+    if (!ggml_inkling2::match_relbias_proj_chain(cgraph, i, kq_b_idx, has_sub)) {
         return false;
     }
+    const int off = has_sub ? 1 : 0;
 
     const ggml_tensor * proj  = cgraph->nodes[i + 0];
     const ggml_tensor * perm0 = cgraph->nodes[i + 1 + off];
@@ -209,14 +199,14 @@ static bool inkling2_match_relbias(const ggml_cgraph * cgraph, int i, ggml_sycl_
         }
     }
 
-    args.type    = GGML_SYCL_INKLING2_RELBIAS;
-    args.n_nodes = out_idx - i + 1;
-    args.dst     = cgraph->nodes[out_idx];
-    args.src[0]  = tab;
-    args.src[1]  = cur;
-    args.src[2]  = pos;
-    args.src[3]  = mask;
-    args.src[4]  = s;
+    args.type     = GGML_SYCL_INKLING2_RELBIAS;
+    args.n_nodes  = out_idx - i + 1;
+    args.dst      = cgraph->nodes[out_idx];
+    args.rel_tab  = tab;
+    args.rel_cur  = cur;
+    args.rel_pos  = pos;
+    args.rel_mask = mask;
+    args.rel_sub  = s;
     return true;
 }
 
@@ -452,27 +442,26 @@ static bool inkling2_match_conv(const ggml_cgraph * cgraph, int i, ggml_sycl_ink
         return false;
     }
 
-    args.type    = GGML_SYCL_INKLING2_CONV;
-    args.n_nodes = out - i + 1;
-    args.dst     = dst;
+    args.type          = GGML_SYCL_INKLING2_CONV;
+    args.n_nodes       = out - i + 1;
+    args.dst           = dst;
     // the matcher already rejected dst vs past/w and a non-disjoint residual, so only
     // the conv input and the dynamic taps remain
-    args.direct  = !inkling2_overlap(dst, cur) && (!dyn3 || !inkling2_overlap(dst, dyn3));
-    args.src[0]  = past;
-    args.src[1]  = cur;
-    args.src[2]  = w;
-    args.src[3]  = cell;
-    args.src[4]  = residual;
-    args.node[0] = cgraph->nodes[scale_idx];
-    args.node[1] = res;
-    args.node[2] = dyn3;
+    args.conv_direct   = !inkling2_overlap(dst, cur) && (!dyn3 || !inkling2_overlap(dst, dyn3));
+    args.conv_past     = past;
+    args.conv_cur      = cur;
+    args.conv_w        = w;
+    args.conv_cell     = cell;
+    args.conv_residual = residual;
+    args.conv_scale    = cgraph->nodes[scale_idx];
+    args.conv_res      = res;
+    args.conv_dyn3     = dyn3;
     return true;
 }
 
 
 static bool inkling2_match_ctrl_norm(const ggml_cgraph * cgraph, int i, ggml_sycl_inkling2_args & args) {
-    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_RMS_NORM, GGML_OP_CONCAT }, { i + 2 }) ||
-        !ggml_check_edges(cgraph, i, { {2, 0, 0}, {2, 1, 1} })) {
+    if (!ggml_inkling2::match_ctrl_norm_chain(cgraph, i)) {
         return false;
     }
 
@@ -490,20 +479,18 @@ static bool inkling2_match_ctrl_norm(const ggml_cgraph * cgraph, int i, ggml_syc
         return false;
     }
 
-    args.type    = GGML_SYCL_INKLING2_CTRL_NORM;
-    args.n_nodes = 3;
-    args.dst     = dst;
-    args.src[0]  = a;
-    args.src[1]  = b;
-    args.node[0] = cgraph->nodes[i + 0];
-    args.node[1] = cgraph->nodes[i + 1];
+    args.type      = GGML_SYCL_INKLING2_CTRL_NORM;
+    args.n_nodes   = 3;
+    args.dst       = dst;
+    args.cn_a      = a;
+    args.cn_b      = b;
+    args.cn_norm_a = cgraph->nodes[i + 0];
+    args.cn_norm_b = cgraph->nodes[i + 1];
     return true;
 }
 
 static bool inkling2_match_ctrl_tail(const ggml_cgraph * cgraph, int i, ggml_sycl_inkling2_args & args) {
-    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL,
-                GGML_OP_ADD }, { i + 5 }) ||
-        !ggml_check_edges(cgraph, i, { {1, 0, 0}, {2, 1, 1}, {4, 0, 3}, {5, 0, 2}, {5, 1, 4} })) {
+    if (!ggml_inkling2::match_ctrl_tail_chain(cgraph, i)) {
         return false;
     }
 
@@ -532,10 +519,10 @@ static bool inkling2_match_ctrl_tail(const ggml_cgraph * cgraph, int i, ggml_syc
     args.type    = GGML_SYCL_INKLING2_CTRL_TAIL;
     args.n_nodes = 6;
     args.dst     = dst;
-    args.src[0]  = f;
-    args.src[1]  = g;
-    args.src[2]  = x;
-    args.src[3]  = m;
+    args.ct_f    = f;
+    args.ct_g    = g;
+    args.ct_x    = x;
+    args.ct_m    = m;
     return true;
 }
 
@@ -853,20 +840,20 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
 
     switch (args.type) {
         case GGML_SYCL_INKLING2_MIX: {
-            const ggml_tensor * p = args.src[0];
-            const ggml_tensor * x = args.src[1];
-            const ggml_tensor * q_t = args.src[2];
+            const ggml_tensor * p   = args.mix_p;
+            const ggml_tensor * x   = args.mix_x;
+            const ggml_tensor * q_t = args.mix_q;
 
             const int n        = (int) x->ne[0];
             const int n_tok    = (int) x->ne[2];
-            const int n_states = (int) args.node[2]->ne[1];
+            const int n_states = (int) args.mix_concat->ne[1];
             const int n_q      = (int) q_t->ne[1];
             const int64_t p_s1 = p->nb[1]/sizeof(float);
             const int64_t p_s2 = p->nb[2]/sizeof(float);
             const int64_t x_s2 = x->nb[2]/sizeof(float);
             const int64_t q_s1 = q_t->nb[1]/sizeof(float);
-            const float eps    = ggml_get_op_params_f32(args.node[0], 0);
-            const float scale  = ggml_get_op_params_f32(args.node[1], 0);
+            const float eps    = ggml_get_op_params_f32(args.mix_norm, 0);
+            const float scale  = ggml_get_op_params_f32(args.mix_softmax, 0);
 
             const float * pd = (const float *) p->data;
             const float * xd = (const float *) x->data;
@@ -884,30 +871,30 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
         } break;
 
         case GGML_SYCL_INKLING2_CTRL_NORM: {
-            const ggml_tensor * a = args.src[0];
-            const ggml_tensor * b = args.src[1];
+            const ggml_tensor * a = args.cn_a;
+            const ggml_tensor * b = args.cn_b;
             inkling2_ctrl_norm_kernel(q, (const float *) a->data, (const float *) b->data, (float *) args.dst->data,
                 (int) a->ne[0], (int) a->ne[1], a->nb[1]/sizeof(float), b->nb[1]/sizeof(float),
-                args.dst->nb[1]/sizeof(float), ggml_get_op_params_f32(args.node[0], 0),
-                ggml_get_op_params_f32(args.node[1], 0));
+                args.dst->nb[1]/sizeof(float), ggml_get_op_params_f32(args.cn_norm_a, 0),
+                ggml_get_op_params_f32(args.cn_norm_b, 0));
         } break;
 
         case GGML_SYCL_INKLING2_CTRL_TAIL: {
-            const ggml_tensor * f = args.src[0];
-            const ggml_tensor * g = args.src[1];
-            const ggml_tensor * x = args.src[2];
-            const ggml_tensor * m = args.src[3];
+            const ggml_tensor * f = args.ct_f;
+            const ggml_tensor * g = args.ct_g;
+            const ggml_tensor * x = args.ct_x;
+            const ggml_tensor * m = args.ct_m;
             inkling2_ctrl_tail_kernel(q, (const float *) f->data, (const float *) g->data, (const float *) x->data,
                 (const float *) m->data, (float *) args.dst->data, (int) args.dst->ne[0], ggml_nelements(args.dst),
                 f->nb[1]/sizeof(float), g->nb[1]/sizeof(float), x->nb[1]/sizeof(float), m->nb[1]/sizeof(float));
         } break;
 
         case GGML_SYCL_INKLING2_RELBIAS: {
-            const ggml_tensor * tab  = args.src[0];
-            const ggml_tensor * cur  = args.src[1];
-            const ggml_tensor * pos  = args.src[2];
-            const ggml_tensor * mask = args.src[3];
-            const ggml_tensor * sink = args.src[4];
+            const ggml_tensor * tab  = args.rel_tab;
+            const ggml_tensor * cur  = args.rel_cur;
+            const ggml_tensor * pos  = args.rel_pos;
+            const ggml_tensor * mask = args.rel_mask;
+            const ggml_tensor * sink = args.rel_sub;
 
             const int n_rel  = (int) tab->ne[0];
             const int n_rows = (int) tab->ne[1];
@@ -955,18 +942,18 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
         } break;
 
         case GGML_SYCL_INKLING2_CONV: {
-            const ggml_tensor * past     = args.src[0];
-            const ggml_tensor * cur      = args.src[1];
-            const ggml_tensor * w        = args.src[2];
-            const ggml_tensor * cell     = args.src[3];
-            const ggml_tensor * residual = args.src[4];
+            const ggml_tensor * past     = args.conv_past;
+            const ggml_tensor * cur      = args.conv_cur;
+            const ggml_tensor * w        = args.conv_w;
+            const ggml_tensor * cell     = args.conv_cell;
+            const ggml_tensor * residual = args.conv_residual;
 
             const int n_col = (int) past->ne[0];
             const int nc    = (int) w->ne[0];
             const int nch   = (int) w->ne[1];
             const int n_tok = (int) cur->ne[0];
             const int n_seq = (int) cur->ne[2];
-            const float scale = ggml_get_op_params_f32(args.node[0], 0);
+            const float scale = ggml_get_op_params_f32(args.conv_scale, 0);
 
             const int64_t past_c = past->nb[1]/sizeof(float);
             const int64_t past_s = past->nb[2]/sizeof(float);
@@ -977,8 +964,8 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
             const int64_t dst_t  = args.dst->nb[1]/sizeof(float);
             const int64_t cell_s = cell->nb[1]/sizeof(float);
 
-            const ggml_tensor * res = args.node[1];
-            const ggml_tensor * dyn = args.node[2];
+            const ggml_tensor * res = args.conv_res;
+            const ggml_tensor * dyn = args.conv_dyn3;
 
             const float * pd = (const float *) past->data;
             const float * cd = (const float *) cur->data;
@@ -991,7 +978,7 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
             const int64_t dyn_s1 = dyn ? dyn->nb[1]/sizeof(float) : 0;
             const int64_t dyn_s2 = dyn ? dyn->nb[2]/sizeof(float) : 0;
 
-            float * dd = (float *) (args.direct ? args.dst->data : res->data);
+            float * dd = (float *) (args.conv_direct ? args.dst->data : res->data);
 
 #define INKLING2_CONV_LAUNCH(HR, NC, HD) \
             inkling2_conv_kernel<HR, NC, HD>(q, pd, cd, wd, rd, yd, d_per_head, dyn_s1, dyn_s2, dd, \
@@ -1014,7 +1001,7 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
             inkling2_conv_state_kernel(q, pd, cd, ed, n_col, nch, n_tok, n_seq,
                 past_c, past_s, cur_t, cur_s, cell_s);
 
-            if (!args.direct && args.dst->data != res->data) {
+            if (!args.conv_direct && args.dst->data != res->data) {
                 q->memcpy(args.dst->data, res->data, ggml_nbytes(args.dst));
             }
         } break;
