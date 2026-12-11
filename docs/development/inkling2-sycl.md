@@ -26,6 +26,39 @@ Fusions:
 The `CTRL_NORM` matcher (`RMS_NORM RMS_NORM CONCAT`) is present but unused: the
 controller does two separate down matmuls and the model does not emit this chain.
 
+### Measured effect
+
+The session-to-session spread on this host is about 5-7%, so the speed column
+is the weak one; the traffic and PPL columns are the meaningful ones.
+
+| change | traffic | correctness | speed |
+|---|---:|---|---|
+| relative bias | 44.0 -> 5.1 GB (`-fa off`), 51.5 -> 2.7 (`-fa on`) | PPL `6.0395/6.0406` vs `6.0447/6.0441`; 16-token prefix matches, the 48-token text flips at ~40 | neutral (`31.81` vs `31.96` t/s) |
+| short conv, static + dynamic | 16.5 -> 6.7 GB | PPL `4.503` vs `4.519`; 16-token prefix matches, the 48-token text flips at ~40 | dynamic `+2.6%/+2.3%`; static neutral |
+| NVFP4 F16 route | ~4 GB | PPL `4.5033` vs `4.5027` | neutral |
+| shared F16 activation | ~1-2 GB | same | neutral |
+
+The traffic model behind the numbers is in `inkling2-traffic.md`.
+
+## F16 activation cache and NVFP4 route
+
+The dense projections of a layer read the same activation: `wq`, `attn_rel` and
+`wqkv_gate` all read `inputs[0]`, and on a SWA layer `wk`/`wv` read it too. The
+SYCL backend keeps a small `ggml_sycl_f16_cache` in the context (4 entries,
+LRU), keyed by the `src1` tensor. The first matmul converts the F32 activation
+to F16 once per split; the later matmuls with the same tensor reuse the buffer.
+It is cleared at the start of each split, and the buffers are freed in the
+context destructor. It is limited to `dst->op == GGML_OP_MUL_MAT` and
+`src1->type == F32`, so the per-expert `MUL_MAT_ID` loop is not cached.
+
+The NVFP4 expert downs ask for BF16 accumulation (`ggml_prec_set_acc`). The F16
+route's accumulator is F32, which is more precise, and the NVFP4 -> F16 dequant
+is exact, so the F16 route is used for them too. That halves the down temp
+traffic versus the F32 SGEMM.
+
+Both changes are correct (the 16-token prefix matches; PPL `4.5033` vs
+`4.5027`) and speed-neutral within the session noise.
+
 ## SIMT grouped GEMM prototype (kept, env-gated)
 
 `ggml/src/ggml-sycl/fused-gemm.cpp` now has a non-XMX grouped GEMM: a 128x32

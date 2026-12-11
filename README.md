@@ -64,6 +64,8 @@ context buffers, excluding the mmap model (`CPU_Mapped`). The host has 7.5 GiB
 of RAM, so the model stays mmap-backed and the runs remain sensitive to memory
 pressure. Repeat runs spread by about ±0.5 t/s; pp128 is the noisiest (±2.0 in
 this set) and pp256 spreads by about ±1.2.
+Across sessions the same pp512 FA off test has ranged 31.4-33.7 t/s, so
+compare configurations back to back.
 
 The fill now reads the model file with `O_DIRECT` instead of copying from the
 mmap, which keeps the ring out of the page cache and avoids the reclaim and

@@ -480,4 +480,6 @@ Consequences:
   streaming, the ticket and ring design, and the measurement plan.
 - `docs/development/inkling2-sycl.md`: SYCL kernels, fusions, and earlier
   streaming experiments.
+- `docs/development/inkling2-traffic.md`: pp1024 GPU traffic and arithmetic
+  intensity.
 - `docs/backend/SYCL.md`: SYCL build and environment variables.
