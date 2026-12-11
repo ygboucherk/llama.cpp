@@ -145,7 +145,31 @@ per-slab versions were all slower than the library GEMM on the ADL iGPU.
 
 The 40 t/s target is not reached. The hybrid is now limited by the CPU MoE
 experts, while putting the experts on the GPU is slower because the iGPU has
-no XMX and the library fallback dequantizes each expert to F32 before GEMM.
+no XMX and the library fallback dequantizes each expert before the GEMM.
+
+### 4. SIMT grouped GEMM prototype (kept, env-gated)
+
+`ggml/src/ggml-sycl/fused-gemm.cpp` now has a non-XMX grouped GEMM: a 32x32
+SIMT tile that reuses the device schedule, the packed F16 B, the `fg_stage_a`
+A-stage and the dst row map. It is enabled with `GGML_SYCL_MMID_SIMT=1` and is
+off by default.
+
+It is correct: the 16-token France prefix matches, and PPL is `4.4619` versus
+`4.5033` for the per-expert library GEMM (the full F32 accumulator is slightly
+more accurate than the library F16 route).
+
+It is not competitive:
+
+| pp512, `-r 1` | SIMT | library GEMM |
+|---|---:|---:|
+| `-fa off` | 19.54 t/s | ~33.5 |
+| `-fa on` | 18.55 t/s | ~30.7 |
+
+The tile widens the F16 operands to F32 for the FMA, so it runs at the F32
+vector rate rather than the F16 rate; the 32x32 tile also pays two work-group
+barriers per K step. The oneDNN F16 GEMM keeps the F16 pipeline and a better
+tile. The prototype is kept as the reference for a fused A-stage,
+F16-accumulate, or larger-tile variant, not as a default path.
 
 ## Next steps
 
